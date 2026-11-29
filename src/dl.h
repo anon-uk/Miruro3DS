@@ -30,6 +30,7 @@ typedef struct {
     long long bytes;
     char err[100];
     long long added;        /* queued at (seconds), keeps the list in order */
+    int speed;              /* KB/s while running (0 otherwise) */
 } dl_t;
 
 void dl_init(void);         /* scan DL_DIR and start the worker */

@@ -13,9 +13,12 @@ char *net_get(const char *url, const char *referer, long *status, size_t *len, c
 char *net_get2(const char *url, const char *referer, const char *origin, long *status, size_t *len, char *err, size_t errlen);
 
 /* GET url into the file at path (replaced). abort (may be NULL) stops it when it becomes non-zero,
- * bytes (may be NULL) counts what arrived. 0 ok, -2 stopped by abort, -1 failed (err filled, file removed) */
+ * bytes (may be NULL) counts what arrived. reuse (may be NULL): a handle kept between calls so the
+ * connection stays open; free it with net_save_done. 0 ok, -2 stopped by abort, -1 failed (err
+ * filled, file removed) */
 int net_save(const char *url, const char *referer, const char *origin, const char *path,
-             volatile int *abort, long long *bytes, char *err, size_t errlen);
+             volatile int *abort, long long *bytes, char *err, size_t errlen, void **reuse);
+void net_save_done(void **reuse);
 
 /* log sink, set by the app */
 extern void (*net_log)(const char *fmt, ...);

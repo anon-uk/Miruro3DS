@@ -23,6 +23,7 @@
 #include "ft.h"
 #include "ctrl.h"
 #include "dl.h"
+#include "upd.h"
 
 /* libctru's default main stack is 32 KB; ffmpeg's stream probing decodes
  * H.264 on this thread and needs much more (crashed in ff_h264 at 0.1) */
@@ -54,6 +55,7 @@ int g_pics = 1;                 /* cover pictures in the graphical interface */
 int g_dlq = 480;                /* height downloads are saved in (at most) */
 int g_dlpar = 4;                /* segments downloaded at once */
 int g_eco;                      /* eco power mode: downloads use the app core only */
+int g_updchk = 1;               /* look for a new version at start */
 static const char *g_help = "";  /* help text of the current screen, to redraw it */
 
 static anime_t *g_res;          /* search results */
@@ -310,8 +312,8 @@ void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\ndlq=%d\ndlpar=%d\npower=%s\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
-            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_dlq, g_dlpar, g_eco ? "eco" : "normal");
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\ndlq=%d\ndlpar=%d\npower=%s\nupdates=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
+            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_dlq, g_dlpar, g_eco ? "eco" : "normal", g_updchk);
     fclose(f);
 }
 
@@ -331,6 +333,7 @@ static void load_config(void)
         if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
         if (!strncmp(l, "pics=", 5)) g_pics = atoi(l + 5) != 0;
         if (!strncmp(l, "dlpar=", 6)) { int n = atoi(l + 6); g_dlpar = n < 1 ? 1 : n > 9 ? 9 : n; }
+        if (!strncmp(l, "updates=", 8)) g_updchk = atoi(l + 8) != 0;
         if (!strncmp(l, "power=", 6)) g_eco = !strncmp(l + 6, "eco", 3);
         if (!strncmp(l, "dlq=", 4)) { int q = atoi(l + 4); g_dlq = q >= 720 ? 720 : q > 360 ? 480 : 360; }
         if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
@@ -500,6 +503,80 @@ static u32 wait_keys(void)
     return KEY_START;
 }
 
+/* ------------------------------------------------------------ playback positions */
+/* positions.txt: "<history key>|<episode>|<seconds>" per line, newest first, at most POS_MAX.
+ * An episode watched to the end (or nearly) is removed, so it starts from the beginning again. */
+#define POS_MAX 200
+typedef struct { char key[160]; char ep[16]; int sec; } pos_t;
+static pos_t *g_posv;
+static int g_npos, g_pos_loaded;
+
+static void pos_load(void)
+{
+    if (g_pos_loaded) return;
+    g_pos_loaded = 1;
+    g_posv = calloc(POS_MAX, sizeof *g_posv);
+    if (!g_posv) return;
+    FILE *f = fopen(DIR "/positions.txt", "r");
+    if (!f) return;
+    char l[256];
+    while (g_npos < POS_MAX && fgets(l, sizeof l, f)) {
+        char *a = strchr(l, '|'), *b = a ? strchr(a + 1, '|') : NULL;
+        if (!b) continue;
+        *a = *b = 0;
+        pos_t *p = &g_posv[g_npos++];
+        snprintf(p->key, sizeof p->key, "%s", l);
+        snprintf(p->ep, sizeof p->ep, "%s", a + 1);
+        p->sec = atoi(b + 1);
+    }
+    fclose(f);
+}
+
+static void pos_save(void)
+{
+    FILE *f = fopen(DIR "/positions.tmp", "w");
+    if (!f) return;
+    for (int i = 0; i < g_npos; i++) fprintf(f, "%s|%s|%d\n", g_posv[i].key, g_posv[i].ep, g_posv[i].sec);
+    if (fclose(f) == 0) { remove(DIR "/positions.txt"); rename(DIR "/positions.tmp", DIR "/positions.txt"); }
+}
+
+static int pos_find(const char *key, const char *ep)
+{
+    for (int i = 0; i < g_npos; i++) if (!strcmp(g_posv[i].key, key) && !strcmp(g_posv[i].ep, ep)) return i;
+    return -1;
+}
+
+double pos_get(const anime_t *a, const char *ep)
+{
+    pos_load();
+    if (!g_posv) return 0;
+    char key[160];
+    make_key(a, key, sizeof key);
+    int i = pos_find(key, ep);
+    return i >= 0 ? g_posv[i].sec : 0;
+}
+
+/* remember where episode ep of a stopped (pos, dur); finished or barely started: forget it */
+static void pos_put(const anime_t *a, const char *ep, double pos, double dur)
+{
+    pos_load();
+    if (!g_posv) return;
+    char key[160];
+    make_key(a, key, sizeof key);
+    int i = pos_find(key, ep);
+    if (i >= 0) { memmove(&g_posv[i], &g_posv[i + 1], (g_npos - i - 1) * sizeof *g_posv); g_npos--; }
+    int done = dur > 0 && (pos >= dur - 90 || pos >= dur * 0.95);   /* the end credits count as watched */
+    if (pos >= 20 && !done) {
+        if (g_npos == POS_MAX) g_npos--;   /* the oldest goes */
+        memmove(&g_posv[1], &g_posv[0], g_npos * sizeof *g_posv);
+        snprintf(g_posv[0].key, sizeof g_posv[0].key, "%s", key);
+        snprintf(g_posv[0].ep, sizeof g_posv[0].ep, "%s", ep);
+        g_posv[0].sec = (int)pos;
+        g_npos++;
+    } else if (i < 0) return;   /* nothing changed */
+    pos_save();
+}
+
 /* ------------------------------------------------------------ player glue */
 static double g_dur, g_pos;
 static int g_next_req;
@@ -598,10 +675,17 @@ static void ctrl_setup(const char *show, const episode_t *e, int local, int has_
     ctrl_reset();
 }
 
+static const episode_t *g_play_ep;   /* the episode playing (for the saved position) */
+
 static void vp_status_cb(const char *title, const vp_state *st)
 {
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
+    static u64 last_save;
+    if (g_play_ep && g_pos > 20 && osGetTime() - last_save > 30000) {
+        last_save = osGetTime();
+        pos_put(&g_show, g_play_ep->num, g_pos, g_dur);
+    }
     g_cv.pos = st->pos;
     g_cv.dur = st->dur;
     g_cv.buffered = st->buffered;
@@ -770,10 +854,16 @@ static int run_player(const char *url, const char *referer, const char *origin, 
     ctrl_setup(g_show.title, e, local, (int)(e - g_eps) + 1 < g_neps);
     ctrl_present();
     dl_pause(1);   /* the network and the memory are the player's */
+    g_play_ep = e;
     g_playing = 1;
     int r = vp_play(url, referer, title, perr, cap);
     g_playing = 0;
+    g_play_ep = NULL;
     dl_pause(0);
+    {   /* where it stopped, for the next time (after sleep: where the lid closed) */
+        double at = g_asleep ? g_sleep_pos : g_pos;
+        if (at > 0 || g_dur > 0) pos_put(&g_show, e->num, at, g_dur);
+    }
     vp_start_at = 0;
     if (g_gui) gui_resume();
     else consoles_init();   /* the player owned the top screen, the controls the bottom one */
@@ -808,7 +898,8 @@ static int play_local(int li, episode_t *e, const char *title, char *msg, size_t
     }
     history_update(&g_show, e->num);
     logf_("playing the download of episode %s\n", e->num);
-    double resume = 0;
+    double resume = pos_get(&g_show, e->num);   /* left unfinished last time: continue there */
+    if (resume > 3) resume -= 3;
     for (;;) {
         busy(resume > 0 ? "reopening the download" : "opening the download");
         int r = run_player(url, "", "", title, e, resume, 1, perr, sizeof perr);
@@ -844,7 +935,10 @@ int play_episode(int ei, char *msg, size_t msglen)
     g_subs_url[0] = 0;
     subs_free(&g_subs);
     overlay_reset();
-    double resume = 0;   /* > 0: continue there (after sleep, or on the next server after a failure) */
+    /* > 0: continue there (left unfinished last time, after sleep, or on the next server after a failure) */
+    double resume = pos_get(&g_show, e->num);
+    if (resume > 3) resume -= 3;
+    if (resume > 0) logf_("continuing at %d:%02d\n", (int)resume / 60, (int)resume % 60);
     int fails = 0, drops = 0;
     for (;;) {
         busy("finding servers");
@@ -1273,6 +1367,7 @@ int main(int argc, char **argv)
     if (ft_init("romfs:/NotoSans-SemiBold.ttf")) app_log("font: romfs:/NotoSans-SemiBold.ttf missing, classic subtitles");
     dl_config(g_eco, g_dlpar);
     dl_init();
+    if (g_updchk) upd_check();
 
     for (;;) {   /* the graphical or the classic interface, switchable in either */
         int sw;
@@ -1284,6 +1379,7 @@ int main(int argc, char **argv)
     logf_("exit: interface left\n");
     int busy_threads = gui_stop();
     dl_exit();
+    upd_exit();
 
     subs_free(&g_subs);
     free(g_res); free(g_eps); free(g_src);

@@ -21,6 +21,7 @@
 #include "net.h"
 #include "overlay.h"
 #include "dl.h"
+#include "upd.h"
 
 int g_gui;
 
@@ -273,7 +274,7 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_DLQ, ST_DLPAR, ST_POWER, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_DLQ, ST_DLPAR, ST_POWER, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_UPD, ST_N };
 static int g_ssel;
 static scr_t g_set_sy;
 #define SET_RH 27
@@ -729,6 +730,17 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
         g_subsize = overlay_size();
         break;
     case ST_PICS: g_pics = v == 2 ? !g_pics : !v; img_enable(g_pics); break;
+    case ST_UPD:   /* 0 / 1: check at start on / off; 8 (A, the button): check, install or restart */
+        if (v == 8 || v == 2) {
+            int st = upd_state(NULL, 0, NULL, NULL, 0);
+            if (st == UPD_AVAILABLE) upd_install();
+            else if (st == UPD_DONE) g_quit_gui = 1;   /* the HOME Menu starts the new version */
+            else if (st != UPD_CHECKING && st != UPD_DOWNLOADING && st != UPD_INSTALLING) upd_check();
+            g_dirty = 1;
+            return;
+        }
+        g_updchk = !v;
+        break;
     case ST_UI:   /* the classic text interface (SELECT there comes back) */
         if (v == 1 || v == 2) { g_ui_text = 1; g_switch = 1; save_config(); }
         return;
@@ -1073,7 +1085,10 @@ static void dl_status(const dl_t *d, char *o, size_t cap, u32 *col)
     switch (d->state) {
     case DL_DONE: snprintf(o, cap, "Downloaded \xc2\xb7 %s", sz); *col = RGB(0x5bd69a); break;
     case DL_RUNNING:
-        if (d->total) snprintf(o, cap, "%d %% \xc2\xb7 %s", d->done * 100 / d->total, sz);
+        if (d->total && d->speed > 0)
+            snprintf(o, cap, d->speed >= 1000 ? "%d %% \xc2\xb7 %s \xc2\xb7 %.1f MB/s" : "%d %% \xc2\xb7 %s \xc2\xb7 %.0f KB/s",
+                     d->done * 100 / d->total, sz, d->speed >= 1000 ? d->speed / 1024.0 : (double)d->speed);
+        else if (d->total) snprintf(o, cap, "%d %% \xc2\xb7 %s", d->done * 100 / d->total, sz);
         else snprintf(o, cap, "Starting\xe2\x80\xa6");
         *col = RGB(C_ACC);
         break;
@@ -1291,7 +1306,7 @@ static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
         "Audio", "Subtitles", "Max quality", "Download quality", "Segments at once", "Download power",
-        "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Top screen", "Subtitle size", "Cover pictures", "Interface", "Updates",
     };
     float y = TAB_H + 9 - g_set_sy.v, rh = SET_RH;
     for (int i = 0; i < ST_N; i++, y += rh) {
@@ -1332,6 +1347,26 @@ static void bot_settings(void)
             break;
         }
         case ST_PICS: seg2(x, y, 62, "On", "Off", g_pics, i); break;
+        case ST_UPD: {   /* left: check at start on / off; right: the action */
+            char v[32], t[48];
+            int pct, st = upd_state(v, sizeof v, &pct, NULL, 0);
+            switch (st) {
+            case UPD_CHECKING: snprintf(t, sizeof t, "Checking\xe2\x80\xa6"); break;
+            case UPD_AVAILABLE: snprintf(t, sizeof t, "Install %s", v); break;
+            case UPD_DOWNLOADING: snprintf(t, sizeof t, "Loading %d%%", pct); break;
+            case UPD_INSTALLING: snprintf(t, sizeof t, "Installing %d%%", pct); break;
+            case UPD_DONE: snprintf(t, sizeof t, "Restart now"); break;
+            case UPD_LATEST: snprintf(t, sizeof t, "Up to date"); break;
+            default: snprintf(t, sizeof t, "Check now"); break;
+            }
+            seg2(x, y, 62, "Auto", "Off", g_updchk, i);
+            float bx = x - 8 - 92;
+            gx_rrect(bx, y, 92, 22, 11, RGB(st == UPD_AVAILABLE || st == UPD_DONE ? C_ACC : C_PANEL2));
+            gx_text_c(bx + 46, y + 4, S_SMALL, RGB(C_TEXT), t);
+            hit(bx, y, 92, 22, H_SET, i << 4 | 8);
+            if (st == UPD_CHECKING || st == UPD_DOWNLOADING || st == UPD_INSTALLING) g_anim = 1;
+            break;
+        }
         case ST_UI:
             seg2(x, y, 62, "Graphic", "Classic", 1, i);
             gx_text(14 + gx_text_w(names[i], S_BODY) + 6, y + 5, S_TINY, RGB(C_DIM), "SELECT");
@@ -1389,7 +1424,9 @@ static void bot_show(void)
 
     if (g_show_st == 2 && g_esel < g_neps) {
         char t[48];
-        snprintf(t, sizeof t, "%s  Episode %s", g_esel == g_last_idx + 1 && g_last_idx >= 0 ? "Continue" : "Play", g_eps[g_esel].num);
+        int at = (int)pos_get(&g_show, g_eps[g_esel].num);
+        if (at > 0) snprintf(t, sizeof t, "Resume %s at %d:%02d", g_eps[g_esel].num, at / 60, at % 60);
+        else snprintf(t, sizeof t, "%s  Episode %s", g_esel == g_last_idx + 1 && g_last_idx >= 0 ? "Continue" : "Play", g_eps[g_esel].num);
         float pw = gx_text_w(t, S_BODY) + 40;
         gx_rrect(10, 36, pw, 26, 13, RGB(C_ACC));
         gx_tri(22, 42, 22, 56, 33, 49, RGB(C_TEXT));
@@ -1692,7 +1729,7 @@ static void tap(int x, int y)
     case H_SET: {
         int row = a >> 4, o = a & 15;
         g_ssel = row;
-        set_change(row, o >= 5 ? o : o == 2 ? -1 : o == 3 ? 1 : o == 4 ? 2 : o);
+        set_change(row, o == 8 ? 8 : o >= 5 ? o : o == 2 ? -1 : o == 3 ? 1 : o == 4 ? 2 : o);
         break;
     }
     case H_BACK: show_close(); break;
@@ -1984,6 +2021,19 @@ int gui_run(void)
         info_tick();
         res_more_tick();
         if (dl_version() != g_dl_ver) { g_dl_ver = dl_version(); g_dirty = 1; }
+        {
+            static int last_upd = -1;
+            char v[32], e[160];
+            int st = upd_state(v, sizeof v, NULL, e, sizeof e);
+            if (st != last_upd) {
+                char t[220];
+                if (st == UPD_AVAILABLE) { snprintf(t, sizeof t, "Miruro3DS %s is out \xc2\xb7 Settings \xe2\x86\x92 Updates", v); toast(t, 0); }
+                if (st == UPD_DONE) { snprintf(t, sizeof t, "Version %s installed \xc2\xb7 restart Miruro3DS", v); toast(t, 0); }
+                if (st == UPD_FAILED && last_upd >= UPD_DOWNLOADING) { snprintf(t, sizeof t, "Update: %s", e); toast(t, 1); }
+                last_upd = st;
+                g_dirty = 1;
+            }
+        }
         if (now_ms() - g_last_draw > 15000) g_dirty = 1;   /* the clock */
         if (g_dirty || g_anim) render();
         else gspWaitForVBlank();

@@ -103,6 +103,8 @@ AccessControlInfo:
   # Service List: what Miruro3DS connects to (srvGetServiceHandle names in the binary)
   ServiceAccessControl:
    - APT:U
+   - am:net
+   - am:u
    - ac:u
    - cfg:u
    - dsp::DSP

@@ -33,7 +33,7 @@ int main(int argc, char **argv)
         dl_t d;
         int i = dl_find(&a, e.num, "sub");
         if (!dl_get(i, &d)) { printf("gone\n"); break; }
-        printf("\rstate %d %d/%d %lld bytes %dp %s   ", d.state, d.done, d.total, d.bytes, d.height, d.err);
+        printf("\rstate %d %d/%d %lld bytes %dp %d KB/s %s   ", d.state, d.done, d.total, d.bytes, d.height, d.speed, d.err);
         fflush(stdout);
         if (d.state == DL_DONE || d.state == DL_FAILED) {
             char url[300], subs[300];

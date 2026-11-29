@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.4.1"
+#define VERSION "0.4.2"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
@@ -21,6 +21,7 @@ extern int g_pics;          /* cover pictures in the graphical interface */
 extern int g_dlq;           /* download quality: 360 / 480 / 720 */
 extern int g_dlpar;         /* segments downloaded at once, 1-9 */
 extern int g_eco;           /* downloads on one core only (saves power) */
+extern int g_updchk;        /* check for updates at start */
 void save_config(void);
 void bottom_light(int on);
 
@@ -31,6 +32,8 @@ int parse_key(const char *key, anime_t *a);   /* 1 = current format */
 void make_key(const anime_t *a, char *out, size_t cap);
 int hist_find(const anime_t *a);
 const char *history_ep(const anime_t *a);
+/* where an episode was left (seconds, 0 = from the start); kept in positions.txt between sessions */
+double pos_get(const anime_t *a, const char *ep);
 
 /* the show being watched and its episodes (play_episode plays g_eps[ei] of g_show) */
 extern anime_t g_show;

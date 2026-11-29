@@ -8,6 +8,7 @@
 #include <time.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <stdint.h>
 #include <unistd.h>
 #include "dl.h"
 #include "net.h"
@@ -19,6 +20,7 @@ static Thread g_th;
 #define LOCK() LightLock_Lock(&g_lk)
 #define UNLOCK() LightLock_Unlock(&g_lk)
 static void nap(int ms) { svcSleepThread((s64)ms * 1000000LL); }
+typedef u64 u64_t;
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -28,6 +30,7 @@ static int g_th_ok;
 #define LOCK() pthread_mutex_lock(&g_lk)
 #define UNLOCK() pthread_mutex_unlock(&g_lk)
 static void nap(int ms) { usleep(ms * 1000); }
+typedef unsigned long long u64_t;
 #endif
 
 #define DL_MAX 300
@@ -337,14 +340,14 @@ static int write_text(const char *path, const char *text)
 }
 
 /* one file with retries; 0 ok, -2 stopped, -1 failed */
-static int fetch(const char *url, const source_t *s, const char *path, long long *bytes, char *err, size_t errlen)
+static int fetch(const char *url, const source_t *s, const char *path, long long *bytes, char *err, size_t errlen, void **h)
 {
     char part[300];
     snprintf(part, sizeof part, "%s.part", path);
     for (int tr = 0; tr < 4; tr++) {
         if (g_abort) return -2;
         long long b0 = *bytes;
-        int r = net_save(url, s->referer, s->origin, part, &g_abort, bytes, err, errlen);
+        int r = net_save(url, s->referer, s->origin, part, &g_abort, bytes, err, errlen, h);
         if (r == 0) { remove(path); return rename(part, path) ? -1 : 0; }
         *bytes = b0;
         if (r == -2 || g_abort) return -2;
@@ -358,8 +361,9 @@ typedef struct {
     dl_list_t *list;
     const source_t *s;
     const char *dirp, *dir;
-    int next, done, since, failed;
+    int next, done, since, failed, running;
     long long bytes;
+    volatile long long live[9];   /* bytes of the file each fetcher is on (not yet in bytes) */
     char err[100];
 } pool_t;
 static pool_t g_pool;
@@ -372,7 +376,8 @@ static void *fetcher(void *arg)
 {
     pool_t *pl = &g_pool;
     char path[320], err[200];
-    (void)arg;
+    int slot = (int)(intptr_t)arg;
+    void *h = NULL;   /* this fetcher's connection, kept from file to file */
     while (!g_abort) {
         LOCK();
         int i = pl->next < pl->list->n ? pl->next++ : -1;
@@ -380,10 +385,12 @@ static void *fetcher(void *arg)
         if (i < 0) break;
         snprintf(path, sizeof path, "%s/%s", pl->dirp, pl->list->name[i]);
         if (file_size(path) > 0) continue;   /* saved before (already counted) */
-        long long b = 0;
-        int r = fetch(pl->list->url[i], pl->s, path, &b, err, sizeof err);
-        if (r == -2) break;
+        pl->live[slot] = 0;
+        int r = fetch(pl->list->url[i], pl->s, path, (long long *)&pl->live[slot], err, sizeof err, &h);
+        long long b = pl->live[slot];
+        if (r == -2) { pl->live[slot] = 0; break; }
         LOCK();
+        pl->live[slot] = 0;
         if (r < 0) {
             if (!pl->failed) { pl->failed = 1; snprintf(pl->err, sizeof pl->err, "segment %d: %s", i + 1, err); }
             g_fail = 1;   /* the others stop too */
@@ -402,13 +409,60 @@ static void *fetcher(void *arg)
         }
         UNLOCK();
     }
+    net_save_done(&h);
+    LOCK();
+    pl->running--;
+    UNLOCK();
 #ifndef __3DS__
     return NULL;
 #endif
 }
 
-/* n fetchers until the list is done, stopped or failed. Normal mode: alternately on the New 3DS's
- * extra core and the app core; eco mode: all on the app core (one core busy, less power) */
+static u64_t now_ms(void)
+{
+#ifdef __3DS__
+    return osGetTime();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+/* while the fetchers run: the download speed (KB/s, smoothed) for the Downloads tab */
+static void pool_watch(void)
+{
+    pool_t *pl = &g_pool;
+    u64_t t0 = now_ms();
+    long long b0 = pl->bytes;
+    double kbs = -1;
+    for (;;) {
+        nap(250);
+        LOCK();
+        int running = pl->running;
+        long long b = pl->bytes;
+        for (int i = 0; i < 9; i++) b += pl->live[i];
+        u64_t t = now_ms();
+        if (t - t0 >= 1000) {
+            double inst = (b - b0) / 1024.0 / ((t - t0) / 1000.0);
+            kbs = kbs < 0 ? inst : kbs * 0.6 + inst * 0.4;
+            t0 = t;
+            b0 = b;
+            dl_t *e = find_dir(pl->dir);
+            if (e) { e->speed = (int)(kbs + 0.5); bump(); }
+        }
+        UNLOCK();
+        if (!running) break;
+    }
+    LOCK();
+    dl_t *e = find_dir(pl->dir);
+    if (e) e->speed = 0;
+    UNLOCK();
+}
+
+/* n fetchers until the list is done, stopped or failed. Normal mode: spread over the New 3DS's
+ * extra core (2), the app core (0) and, when the system lets the app have some of its time,
+ * the system core (1); eco mode: all on the app core (one core busy, less power) */
 static void pool_run(int n, int eco)
 {
 #ifdef __3DS__
@@ -418,20 +472,35 @@ static void pool_run(int n, int eco)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
+    /* the system core runs the network services too: lend the app only a quarter of it */
+    int core1 = !eco && n >= 3 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(25));
+    static const int spread[3] = { 2, -2, 1 };
+    g_pool.running = n;
     for (int i = 0; i < n; i++) {
-        int core = !eco && n3ds && (i & 1) == 0 ? 2 : -2;
-        th[nt] = threadCreate(fetcher, NULL, 96 * 1024, prio, core, false);
-        if (!th[nt] && core != -2) th[nt] = threadCreate(fetcher, NULL, 96 * 1024, prio, -2, false);
+        int core = eco ? -2 : spread[i % 3];
+        if (core == 2 && !n3ds) core = -2;
+        if (core == 1 && !core1) core = n3ds ? 2 : -2;
+        th[nt] = threadCreate(fetcher, (void *)(intptr_t)i, 96 * 1024, prio, core, false);
+        if (!th[nt] && core != -2) th[nt] = threadCreate(fetcher, (void *)(intptr_t)i, 96 * 1024, prio, -2, false);
         if (th[nt]) nt++;
     }
-    if (!nt) fetcher(NULL);   /* no thread could be made: here */
+    LOCK();
+    g_pool.running -= n - nt;   /* the ones that could not start */
+    UNLOCK();
+    if (!nt) { g_pool.running = 1; fetcher(NULL); }   /* no thread could be made: here */
+    else pool_watch();
     for (int i = 0; i < nt; i++) { threadJoin(th[i], U64_MAX); threadFree(th[i]); }
 #else
     pthread_t th[9];
     int nt = 0;
     (void)eco;
-    for (int i = 0; i < n; i++) if (!pthread_create(&th[nt], NULL, fetcher, NULL)) nt++;
-    if (!nt) fetcher(NULL);
+    g_pool.running = n;
+    for (int i = 0; i < n; i++) if (!pthread_create(&th[nt], NULL, fetcher, (void *)(intptr_t)i)) nt++;
+    LOCK();
+    g_pool.running -= n - nt;
+    UNLOCK();
+    if (!nt) { g_pool.running = 1; fetcher(NULL); }
+    else pool_watch();
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
 #endif
 }
@@ -463,7 +532,7 @@ static int run(dl_t *d)
                 const source_t *h = i < 0 ? s : &src[i];
                 if (i >= 0 && (strcmp(h->provider, s->provider) || strcmp(h->subs, s->subs) || !strcmp(h->referer, s->referer))) continue;
                 long long sb = 0;
-                net_save(s->subs, h->referer, h->origin, path, &g_abort, &sb, err, sizeof err);
+                net_save(s->subs, h->referer, h->origin, path, &g_abort, &sb, err, sizeof err, NULL);
             }
     }
     if (g_abort) { free(src); return -2; }
@@ -471,7 +540,7 @@ static int run(dl_t *d)
     if (!s->hls) {   /* one file */
         progress(d->dir, 0, 1, 0, s->height);
         snprintf(path, sizeof path, "%s/video.mp4", dirp);
-        int r = fetch(s->url, s, path, &bytes, err, sizeof err);
+        int r = fetch(s->url, s, path, &bytes, err, sizeof err, NULL);
         if (r == 0) { progress(d->dir, 1, 1, bytes, 0); ret = 0; }
         else if (r == -2) ret = -2;
         else snprintf(d->err, sizeof d->err, "%s", err);

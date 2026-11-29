@@ -14,12 +14,36 @@
 #include <3ds.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
+#include <mbedtls/ssl_ciphersuites.h>
 static mbedtls_x509_crt g_cacert;
 static int g_cacert_ok;
 static LightLock g_locks[CURL_LOCK_DATA_LAST];
+/* cipher suites: ChaCha20-Poly1305 first. The 3DS's ARM11 has no AES instructions, and
+ * ChaCha20 is the cheaper cipher in software, so a server that honours the client's order
+ * (most do) decrypts faster here; every other suite mbedtls has follows, unchanged. */
+static int g_suites[256];
+static void suites_init(void)
+{
+    static const int first[] = {
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    };
+    int n = 0;
+    for (size_t i = 0; i < sizeof first / sizeof *first; i++)
+        if (mbedtls_ssl_ciphersuite_from_id(first[i])) g_suites[n++] = first[i];
+    for (const int *p = mbedtls_ssl_list_ciphersuites(); *p && n < 255; p++) {
+        int dup = 0;
+        for (int k = 0; k < n; k++) dup |= g_suites[k] == *p;
+        if (!dup) g_suites[n++] = *p;
+    }
+    g_suites[n] = 0;
+}
+
 static CURLcode sslctx_cb(CURL *curl, void *sslctx, void *parm)
 {
     if (g_cacert_ok) mbedtls_ssl_conf_ca_chain((mbedtls_ssl_config *)sslctx, &g_cacert, NULL);
+    if (g_suites[0]) mbedtls_ssl_conf_ciphersuites((mbedtls_ssl_config *)sslctx, g_suites);
     return CURLE_OK;
 }
 static void lk(CURL *h, curl_lock_data d, curl_lock_access a, void *u) { LightLock_Lock(&g_locks[d]); }
@@ -48,6 +72,7 @@ int net_init(const char *ca_bundle)
         if (r != 0) net_log("[tls] CA bundle: %d (%s)\n", r, g_cacert_ok ? "partly ok" : "FAILED");
     }
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) LightLock_Init(&g_locks[i]);
+    suites_init();
 #else
     (void)ca_bundle;
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) pthread_mutex_init(&g_locks[i], NULL);
@@ -170,15 +195,25 @@ static int on_progress(void *u, curl_off_t dt, curl_off_t dn, curl_off_t ut, cur
     return s->abort && *s->abort;
 }
 
+#define SAVE_BUF (256 * 1024)   /* the SD card is much faster with large writes */
+
+void net_save_done(void **reuse)
+{
+    if (reuse && *reuse) { curl_easy_cleanup(*reuse); *reuse = NULL; }
+}
+
 int net_save(const char *url, const char *referer, const char *origin, const char *path,
-             volatile int *abort, long long *bytes, char *err, size_t errlen)
+             volatile int *abort, long long *bytes, char *err, size_t errlen, void **reuse)
 {
     if (err && errlen) err[0] = 0;
     FILE *f = fopen(path, "wb");
     if (!f) { if (err) snprintf(err, errlen, "cannot write to the SD card"); return -1; }
-    char *fbuf = malloc(32768);   /* several downloads can run at once: one buffer each */
-    if (fbuf) setvbuf(f, fbuf, _IOFBF, 32768);
-    CURL *e = curl_easy_init();
+    char *fbuf = malloc(SAVE_BUF);   /* several downloads can run at once: one buffer each */
+    if (fbuf) setvbuf(f, fbuf, _IOFBF, SAVE_BUF);
+    /* a handle kept by the caller keeps its connection open for the next file (no new
+     * TCP + TLS handshake per segment); curl_easy_reset keeps that, clears the options */
+    CURL *e = reuse && *reuse ? *reuse : curl_easy_init();
+    if (e && reuse && *reuse) curl_easy_reset(e);
     if (!e) { fclose(f); free(fbuf); if (err) snprintf(err, errlen, "curl init failed"); return -1; }
     struct curl_slist *hl = NULL;
     char eb[CURL_ERROR_SIZE] = "";
@@ -200,7 +235,11 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
         curl_easy_setopt(e, CURLOPT_HTTPHEADER, hl);
     }
     CURLcode rc = curl_easy_perform(e);
-    curl_easy_cleanup(e);
+    if (reuse && rc == CURLE_OK) *reuse = e;
+    else {   /* a failed transfer may leave the connection broken: start fresh next time */
+        curl_easy_cleanup(e);
+        if (reuse) *reuse = NULL;
+    }
     curl_slist_free_all(hl);
     int bad = fclose(f) != 0;
     free(fbuf);
