@@ -1,6 +1,8 @@
 Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [ani3ds](https://github.com/affemitwaffe091/ani3ds) 0.3.0.
 
-**Install:** put `Miruro3DS.cia` on the SD card and install it with FBI (a `.3dsx` cannot use the hardware video decoder). It installs next to ani3ds; your ani3ds history and settings are copied over on the first start.
+**Install:** in FBI, **Remote Install → Scan QR Code** with the code below, or put `Miruro3DS.cia` on the SD card and install it with FBI (a `.3dsx` cannot use the hardware video decoder). It installs next to ani3ds; your ani3ds history and settings are copied over on the first start.
+
+![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
 ### New in 0.4.0
 - **Subtitles in a proper font:** Noto Sans SemiBold with a soft outline, full UTF-8 (accents, dashes, quotes), sharp in 800 px mode; size 75–200 %

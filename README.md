@@ -67,8 +67,12 @@ The bottom screen shows touch controls while a video plays: title and episode, a
 - Wi-Fi with roughly 2-3 Mbit/s for 720p
 - 480p and 720p play smoothly, also heavy 3D CG shows, in 400 and 800 px mode
 
-## Install
-Download `Miruro3DS.cia` from [Releases](https://github.com/anon-uk/Miruro3DS/releases/latest) and install it with FBI. It has its own title ID, so it installs next to ani3ds. On the first start the history and settings of ani3ds (`sdmc:/3ds/ani3ds/`) are copied over.
+## Install with FBI
+In FBI, open **Remote Install → Scan QR Code** and scan this code. It always installs the CIA from the latest release.
+
+<img src="3ds/fbi-qr.png" alt="QR code: latest Miruro3DS.cia" width="200">
+
+Or download `Miruro3DS.cia` from [Releases](https://github.com/anon-uk/Miruro3DS/releases/latest) and install it with FBI. It has its own title ID, so it installs next to ani3ds. On the first start the history and settings of ani3ds (`sdmc:/3ds/ani3ds/`) are copied over.
 
 ## Limits
 - 1080p-only streams cannot play (the MVD system module crashes on 1080p); servers that only have 1080p are skipped
