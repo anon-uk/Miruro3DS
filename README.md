@@ -12,6 +12,8 @@ Since 0.3 it has a graphical interface that works like visiting a website: the s
 - On an anime's page press **X** (or tap the download button next to Play): download the selected episode, or **Y** every episode from it to the end of the series
 - Downloads run in the background while you browse; they pause while a video plays and continue afterwards, also after restarting the app (finished parts are kept). Without Wi-Fi the queue waits
 - The quality is set in **Settings → Download quality** (360p, 480p or 720p; the tallest stream up to it is saved), separate from the streaming quality
+- **Settings → Segments at once** (1-9, default 4): how many parts of an episode download at the same time; more is usually faster on a good connection
+- **Settings → Download power:** *Normal* spreads downloads over two CPU cores (the New 3DS's extra core and the app core) for speed, *Eco* keeps them on one core to save battery. Both settings apply from the next episode in the queue
 - The **Downloads** tab lists them with progress and size: A plays (no Wi-Fi needed), Y deletes or cancels; failed ones are retried with A. Downloaded episodes also play from the card when chosen on the anime's page (green dot in the episode grid)
 - Subtitles are saved with the episode; HLS streams are saved segment by segment (also with a separate audio track or encrypted segments) with playlists pointing at the local files
 - Space depends on the stream's bit rate: expect a few hundred MB per 24-minute episode at 480p and more at 720p
@@ -79,7 +81,7 @@ Or download `Miruro3DS.cia` from [Releases](https://github.com/anon-uk/Miruro3DS
 - The app refuses streams larger than 1920x720
 
 ## Files on the SD card (`sdmc:/3ds/Miruro3DS/`)
-- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`, `dlq=`), `downloads/` (one folder per episode: `info.txt`, playlists and segments or `video.mp4`, `subs.vtt`), `log.txt` (links in it are shortened to host and file name, so a shared log contains no working stream link)
+- `history.txt` (keyed on AniList ids like ani-cli; entries from 0.1.x are converted when you open them), `covers.txt` (the history's cover pictures, kept apart so `history.txt` keeps its format), `config.txt` (mode, subtitles, `maxq=`, `wide=`, `subsize=`, `ui=gui|text`, `pics=`, `vol=`, `dlq=`, `dlpar=`, `power=eco|normal`), `downloads/` (one folder per episode: `info.txt`, playlists and segments or `video.mp4`, `subs.vtt`), `log.txt` (links in it are shortened to host and file name, so a shared log contains no working stream link)
 - `debug` (empty file): verbose player log (decode times, A/V sync, network) with full links, for testing
 - `nol2` (empty file): run with the New 3DS L2 cache off
 

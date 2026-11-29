@@ -52,6 +52,8 @@ int g_bot_off;                  /* bottom screen backlight off (SELECT) */
 int g_ui_text;                  /* classic text interface (config ui=text) */
 int g_pics = 1;                 /* cover pictures in the graphical interface */
 int g_dlq = 480;                /* height downloads are saved in (at most) */
+int g_dlpar = 4;                /* segments downloaded at once */
+int g_eco;                      /* eco power mode: downloads use the app core only */
 static const char *g_help = "";  /* help text of the current screen, to redraw it */
 
 static anime_t *g_res;          /* search results */
@@ -308,8 +310,8 @@ void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\ndlq=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
-            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_dlq);
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\ndlq=%d\ndlpar=%d\npower=%s\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
+            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_dlq, g_dlpar, g_eco ? "eco" : "normal");
     fclose(f);
 }
 
@@ -328,6 +330,8 @@ static void load_config(void)
         if (!strncmp(l, "ui=text", 7)) g_ui_text = 1;
         if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
         if (!strncmp(l, "pics=", 5)) g_pics = atoi(l + 5) != 0;
+        if (!strncmp(l, "dlpar=", 6)) { int n = atoi(l + 6); g_dlpar = n < 1 ? 1 : n > 9 ? 9 : n; }
+        if (!strncmp(l, "power=", 6)) g_eco = !strncmp(l + 6, "eco", 3);
         if (!strncmp(l, "dlq=", 4)) { int q = atoi(l + 4); g_dlq = q >= 720 ? 720 : q > 360 ? 480 : 360; }
         if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
     }
@@ -1267,6 +1271,7 @@ int main(int argc, char **argv)
     printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
     load_config();
     if (ft_init("romfs:/NotoSans-SemiBold.ttf")) app_log("font: romfs:/NotoSans-SemiBold.ttf missing, classic subtitles");
+    dl_config(g_eco, g_dlpar);
     dl_init();
 
     for (;;) {   /* the graphical or the classic interface, switchable in either */

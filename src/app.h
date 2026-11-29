@@ -19,6 +19,8 @@ extern int g_subs_on, g_maxq, g_wide, g_subsize, g_bot_off;
 extern int g_ui_text;       /* classic text interface instead of the graphical one */
 extern int g_pics;          /* cover pictures in the graphical interface */
 extern int g_dlq;           /* download quality: 360 / 480 / 720 */
+extern int g_dlpar;         /* segments downloaded at once, 1-9 */
+extern int g_eco;           /* downloads on one core only (saves power) */
 void save_config(void);
 void bottom_light(int on);
 

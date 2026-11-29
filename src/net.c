@@ -176,10 +176,10 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
     if (err && errlen) err[0] = 0;
     FILE *f = fopen(path, "wb");
     if (!f) { if (err) snprintf(err, errlen, "cannot write to the SD card"); return -1; }
-    static char fbuf[32768];   /* one download at a time (the download thread) */
-    setvbuf(f, fbuf, _IOFBF, sizeof fbuf);
+    char *fbuf = malloc(32768);   /* several downloads can run at once: one buffer each */
+    if (fbuf) setvbuf(f, fbuf, _IOFBF, 32768);
     CURL *e = curl_easy_init();
-    if (!e) { fclose(f); if (err) snprintf(err, errlen, "curl init failed"); return -1; }
+    if (!e) { fclose(f); free(fbuf); if (err) snprintf(err, errlen, "curl init failed"); return -1; }
     struct curl_slist *hl = NULL;
     char eb[CURL_ERROR_SIZE] = "";
     save_t s = { f, abort, bytes };
@@ -203,6 +203,7 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
     curl_easy_cleanup(e);
     curl_slist_free_all(hl);
     int bad = fclose(f) != 0;
+    free(fbuf);
     if (rc != CURLE_OK || bad) {
         if (err) snprintf(err, errlen, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "stopped" : bad ? "cannot write to the SD card" : eb[0] ? eb : curl_easy_strerror(rc));
         remove(path);

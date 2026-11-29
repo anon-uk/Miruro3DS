@@ -35,12 +35,13 @@ static void nap(int ms) { usleep(ms * 1000); }
 static dl_t *g_dl;
 static int g_n;
 static volatile unsigned g_ver;
-static volatile int g_quit, g_pause, g_stop, g_abort, g_started;
+static volatile int g_quit, g_pause, g_stop, g_fail, g_abort, g_started;
+static volatile int g_eco, g_par = 4;    /* settings: one core only, segments at once (1-9) */
 static char g_cur[64];              /* folder being downloaded ("" none) */
 static volatile int g_cur_removed;  /* ... and it was removed meanwhile: delete when it stops */
 
 static void bump(void) { g_ver++; }
-static void set_abort(void) { g_abort = g_quit || g_pause || g_stop; }
+static void set_abort(void) { g_abort = g_quit || g_pause || g_stop || g_fail; }
 
 /* ------------------------------------------------------------ files */
 static void dir_path(const char *dir, char *out, size_t cap) { snprintf(out, cap, "%s/%s", DL_DIR, dir); }
@@ -352,6 +353,89 @@ static int fetch(const char *url, const source_t *s, const char *path, long long
     return -1;
 }
 
+/* ------------------------------------------------------------ parallel segment downloads */
+typedef struct {
+    dl_list_t *list;
+    const source_t *s;
+    const char *dirp, *dir;
+    int next, done, since, failed;
+    long long bytes;
+    char err[100];
+} pool_t;
+static pool_t g_pool;
+
+#ifdef __3DS__
+static void fetcher(void *arg)
+#else
+static void *fetcher(void *arg)
+#endif
+{
+    pool_t *pl = &g_pool;
+    char path[320], err[200];
+    (void)arg;
+    while (!g_abort) {
+        LOCK();
+        int i = pl->next < pl->list->n ? pl->next++ : -1;
+        UNLOCK();
+        if (i < 0) break;
+        snprintf(path, sizeof path, "%s/%s", pl->dirp, pl->list->name[i]);
+        if (file_size(path) > 0) continue;   /* saved before (already counted) */
+        long long b = 0;
+        int r = fetch(pl->list->url[i], pl->s, path, &b, err, sizeof err);
+        if (r == -2) break;
+        LOCK();
+        if (r < 0) {
+            if (!pl->failed) { pl->failed = 1; snprintf(pl->err, sizeof pl->err, "segment %d: %s", i + 1, err); }
+            g_fail = 1;   /* the others stop too */
+            set_abort();
+            UNLOCK();
+            break;
+        }
+        pl->bytes += b;
+        pl->done++;
+        dl_t *e = find_dir(pl->dir);
+        if (e) {
+            e->done = pl->done;
+            e->bytes = pl->bytes;
+            if (++pl->since >= 25) { pl->since = 0; save_info(e); }   /* survives a crash or power off */
+            bump();
+        }
+        UNLOCK();
+    }
+#ifndef __3DS__
+    return NULL;
+#endif
+}
+
+/* n fetchers until the list is done, stopped or failed. Normal mode: alternately on the New 3DS's
+ * extra core and the app core; eco mode: all on the app core (one core busy, less power) */
+static void pool_run(int n, int eco)
+{
+#ifdef __3DS__
+    Thread th[9];
+    int nt = 0;
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    bool n3ds = false;
+    APT_CheckNew3DS(&n3ds);
+    for (int i = 0; i < n; i++) {
+        int core = !eco && n3ds && (i & 1) == 0 ? 2 : -2;
+        th[nt] = threadCreate(fetcher, NULL, 96 * 1024, prio, core, false);
+        if (!th[nt] && core != -2) th[nt] = threadCreate(fetcher, NULL, 96 * 1024, prio, -2, false);
+        if (th[nt]) nt++;
+    }
+    if (!nt) fetcher(NULL);   /* no thread could be made: here */
+    for (int i = 0; i < nt; i++) { threadJoin(th[i], U64_MAX); threadFree(th[i]); }
+#else
+    pthread_t th[9];
+    int nt = 0;
+    (void)eco;
+    for (int i = 0; i < n; i++) if (!pthread_create(&th[nt], NULL, fetcher, NULL)) nt++;
+    if (!nt) fetcher(NULL);
+    for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+#endif
+}
+
 /* the episode in d: 0 done, -2 stopped (pause, exit, removed), -1 failed (d->err) */
 static int run(dl_t *d)
 {
@@ -464,20 +548,22 @@ static int run(dl_t *d)
     }
     progress(d->dir, done, list.n, bytes, height);
     d->total = list.n;
-    for (int i = 0, since = 0; i < list.n; i++) {
-        snprintf(path, sizeof path, "%s/%s", dirp, list.name[i]);
-        if (file_size(path) > 0) continue;
-        int r = fetch(list.url[i], s, path, &bytes, err, sizeof err);
-        if (r == -2) { ret = -2; goto out; }
-        if (r < 0) { snprintf(d->err, sizeof d->err, "segment %d: %s", i + 1, err); goto out; }
-        progress(d->dir, ++done, list.n, bytes, 0);
-        if (++since >= 25) {   /* progress on the card now and then (survives a crash or power off) */
-            since = 0;
-            LOCK();
-            dl_t *e = find_dir(d->dir);
-            if (e) save_info(e);
-            UNLOCK();
-        }
+    {   /* the missing files, several at once (Settings: simultaneous downloads, power mode) */
+        pool_t *pl = &g_pool;
+        memset(pl, 0, sizeof *pl);
+        pl->list = &list; pl->s = s; pl->dirp = dirp; pl->dir = d->dir;
+        pl->done = done; pl->bytes = bytes;
+        g_fail = 0;
+        set_abort();
+        int n = g_par < 1 ? 1 : g_par > 9 ? 9 : g_par;
+        if (n > list.n - done) n = list.n - done > 0 ? list.n - done : 1;
+        pool_run(n, g_eco);
+        if (pl->failed) { snprintf(d->err, sizeof d->err, "%s", pl->err); g_fail = 0; set_abort(); goto out; }
+        if (g_abort || pl->done < list.n) { ret = -2; goto out; }
+        LOCK();
+        dl_t *e = find_dir(d->dir);
+        if (e) save_info(e);
+        UNLOCK();
     }
     {   /* complete: the playlist the player opens appears only now */
         char tmp[320];
@@ -602,6 +688,12 @@ void dl_exit(void)
     pthread_join(g_th, NULL);
 #endif
     g_started = 0;
+}
+
+void dl_config(int eco, int parallel)
+{
+    g_eco = eco;
+    g_par = parallel < 1 ? 1 : parallel > 9 ? 9 : parallel;
 }
 
 void dl_pause(int on)

@@ -273,8 +273,10 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_DLQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_DLQ, ST_DLPAR, ST_POWER, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
 static int g_ssel;
+static scr_t g_set_sy;
+#define SET_RH 27
 
 /* downloads tab */
 static int g_dsel;
@@ -715,6 +717,13 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
         break;
     }
     case ST_WIDE: g_wide = v == 2 ? !g_wide : v; gx_set_wide(g_wide); break;
+    case ST_DLPAR:   /* v: -1 / +1, 2 = back to 4 */
+        g_dlpar = v == 2 ? 4 : g_dlpar + v;
+        if (g_dlpar < 1) g_dlpar = 1;
+        if (g_dlpar > 9) g_dlpar = 9;
+        dl_config(g_eco, g_dlpar);
+        break;
+    case ST_POWER: g_eco = v == 2 ? !g_eco : !v ? 1 : 0; dl_config(g_eco, g_dlpar); break;
     case ST_SUBSIZE:
         overlay_set_size(v == 2 ? 100 : g_subsize + v * 25);
         g_subsize = overlay_size();
@@ -1207,7 +1216,6 @@ static void bot_downloads(void)
         if (d.state == DL_RUNNING && d.total) {   /* progress bar */
             gx_rrect(58 + tw * 0.62f, y + 40, tw * 0.38f, 4, 2, RGB(C_LINE));
             gx_rrect(58 + tw * 0.62f, y + 40, tw * 0.38f * d.done / d.total, 4, 2, RGB(C_ACC));
-            g_anim = 1;
         }
         float bx = BOT_W - 44;   /* delete */
         gx_circle(bx + 16, y + (HROW_H - 6) / 2, 11, RGB(f ? C_PANEL : C_PANEL2));
@@ -1282,9 +1290,10 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Max quality", "Download quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Audio", "Subtitles", "Max quality", "Download quality", "Segments at once", "Download power",
+        "Top screen", "Subtitle size", "Cover pictures", "Interface",
     };
-    float y = TAB_H + 6, rh = 25.5f;
+    float y = TAB_H + 9 - g_set_sy.v, rh = SET_RH;
     for (int i = 0; i < ST_N; i++, y += rh) {
         int f = i == g_ssel;
         if (f) gx_rrect(4, y - 2, BOT_W - 8, rh - 1, 8, RGB(C_PANEL));
@@ -1307,9 +1316,12 @@ static void bot_settings(void)
             }
             break;
         }
+        case ST_POWER: seg2(x, y, 62, "Eco", "Normal", g_eco, i); break;
+        case ST_DLPAR:
         case ST_SUBSIZE: {
             char t[16];
-            snprintf(t, sizeof t, "%d%%", g_subsize);
+            if (i == ST_DLPAR) snprintf(t, sizeof t, "%d", g_dlpar);
+            else snprintf(t, sizeof t, "%d%%", g_subsize);
             gx_rrect(x, y, 124, 22, 11, RGB(C_PANEL2));
             gx_text_c(x + 14, y + 2, S_BODY, RGB(C_TEXT), "-");
             gx_text_c(x + 62, y + 4, S_SMALL, RGB(C_TEXT), t);
@@ -1392,7 +1404,6 @@ static void bot_show(void)
             gx_rect(cx - 1.5f, cy - 7, 3, 7, fg);
             gx_tri(cx - 5, cy - 1, cx + 5, cy - 1, cx, cy + 5, fg);
             gx_rect(cx - 6, cy + 7, 12, 2, fg);
-            if (ds == DL_RUNNING) g_anim = 1;
             hit(dx, 36, 26, 26, H_DL, 0);
         }
         if (g_neps > EP_RANGE) {   /* 1-100, 101-200 ... */
@@ -1723,6 +1734,7 @@ static void touch(u32 kd, u32 kh, u32 ku)
         case TAB_SEARCH: g_t.v = &g_res_sy; break;
         case TAB_HISTORY: g_t.v = &g_hist_sy; break;
         case TAB_DOWNLOADS: g_t.v = &g_dl_sy; break;
+        case TAB_SETTINGS: g_t.v = &g_set_sy; break;
         }
         if (g_t.v) g_t.bv = g_t.v->v;
         if (g_t.h) g_t.bh = g_t.h->v;
@@ -1807,7 +1819,8 @@ static void keys_settings(u32 k)
 {
     if ((k & KEY_DOWN) && g_ssel + 1 < ST_N) g_ssel++;
     if ((k & KEY_UP) && g_ssel > 0) g_ssel--;
-    if (g_ssel == ST_SUBSIZE || g_ssel == ST_DLQ) {
+    if (k & (KEY_UP | KEY_DOWN)) scr_show(&g_set_sy, g_ssel * SET_RH, (g_ssel + 1) * SET_RH + 12, SCR_H - TAB_H - 1);
+    if (g_ssel == ST_SUBSIZE || g_ssel == ST_DLQ || g_ssel == ST_DLPAR) {
         if (k & KEY_LEFT) set_change(g_ssel, -1);
         if (k & KEY_RIGHT) set_change(g_ssel, 1);
         if (k & KEY_A) set_change(g_ssel, g_ssel == ST_DLQ ? 1 : 2);
@@ -1901,6 +1914,7 @@ static int animate(void)
     case TAB_SEARCH: m |= scr_step(&g_res_sy, res_max()); break;
     case TAB_HISTORY: m |= scr_step(&g_hist_sy, hist_max()); break;
     case TAB_DOWNLOADS: m |= scr_step(&g_dl_sy, 12 + dl_count() * HROW_H - (SCR_H - TAB_H - 1)); break;
+    case TAB_SETTINGS: m |= scr_step(&g_set_sy, 14 + ST_N * SET_RH - (SCR_H - TAB_H - 1)); break;
     }
     return m;
 }

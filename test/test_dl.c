@@ -1,5 +1,5 @@
 /* host test of the download manager against a public HLS stream (scraper stubbed):
- * build/td [master-url] [maxq] -> build/downloads/..., then check the result with ffprobe */
+ * build/td [master-url] [maxq] [episode] [parallel 1-9] -> build/downloads/..., then check the result with ffprobe */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +22,7 @@ int main(int argc, char **argv)
 {
     g_url = argc > 1 ? argv[1] : "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
     net_init(NULL);
+    dl_config(0, argc > 4 ? atoi(argv[4]) : 4);
     dl_init();
     anime_t a = { 0 };
     strcpy(a.id, "test-show"); strcpy(a.al, "1"); strcpy(a.title, "Test show");
