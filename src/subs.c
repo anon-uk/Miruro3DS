@@ -1,4 +1,4 @@
-/* WebVTT / SRT cues -> plain text in code page 437 (libctru's console font) */
+/* WebVTT / SRT cues -> plain UTF-8 text (tags stripped); text_437 converts for the console font */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,9 +54,9 @@ static unsigned char to437(unsigned cp)
 }
 
 /* strip <tags> and {\an8}-style overrides, decode entities + UTF-8 */
-static char *clean_text(const char *s, size_t n)
+static char *clean_text(const char *s, size_t n, int utf8)
 {
-    char *o = malloc(n * 3 + 1);
+    char *o = malloc(n * 4 + 1);
     size_t w = 0;
     for (size_t i = 0; i < n;) {
         unsigned char c = s[i];
@@ -79,6 +79,14 @@ static char *clean_text(const char *s, size_t n)
         i++;
         for (int k = 0; k < extra && i < n; k++) cp = (cp << 6) | (s[i++] & 63);
         if (cp == '\r') continue;
+        if (utf8) {   /* keep the text; only no-break spaces become spaces */
+            if (cp == 0xA0) cp = ' ';
+            if (cp < 0x80) o[w++] = (char)cp;
+            else if (cp < 0x800) { o[w++] = 0xC0 | cp >> 6; o[w++] = 0x80 | (cp & 63); }
+            else if (cp < 0x10000) { o[w++] = 0xE0 | cp >> 12; o[w++] = 0x80 | (cp >> 6 & 63); o[w++] = 0x80 | (cp & 63); }
+            else { o[w++] = 0xF0 | cp >> 18; o[w++] = 0x80 | (cp >> 12 & 63); o[w++] = 0x80 | (cp >> 6 & 63); o[w++] = 0x80 | (cp & 63); }
+            continue;
+        }
         unsigned char b = to437(cp);
         if (b == 0xFF) { o[w++] = '.'; o[w++] = '.'; o[w++] = '.'; }
         else if (b) o[w++] = b;
@@ -97,7 +105,7 @@ static int cmp_cue(const void *a, const void *b)
 
 void text_437(char *s)
 {
-    char *t = clean_text(s, strlen(s));
+    char *t = clean_text(s, strlen(s), 0);
     strcpy(s, t);   /* never longer: every code point shrinks to one byte ("..." is 3 for 3) */
     free(t);
 }
@@ -212,7 +220,7 @@ static int parse_ass(subs_t *s, const char *t)
             buf[w++] = tx[k];
         }
         buf[w] = 0;
-        if (!drawing) push(s, &cap, a, b, clean_text(buf, w));
+        if (!drawing) push(s, &cap, a, b, clean_text(buf, w, 1));
         free(buf);
     }
     qsort(s->c, s->n, sizeof *s->c, cmp_cue);
@@ -252,7 +260,7 @@ int subs_parse(subs_t *s, const char *vtt)
             if (!nl) break;
         }
         if (s->n == cap) { cap *= 2; s->c = realloc(s->c, cap * sizeof *s->c); }
-        char *txt = clean_text(t, te - t);
+        char *txt = clean_text(t, te - t, 1);
         if (txt[0]) { s->c[s->n].a = a; s->c[s->n].b = b; s->c[s->n].text = txt; s->n++; }
         else free(txt);
         p = te;

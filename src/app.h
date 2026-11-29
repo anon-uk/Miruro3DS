@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.3.0"
+#define VERSION "0.4.0"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
@@ -18,6 +18,7 @@ extern char g_mode[8];      /* "sub" | "dub" */
 extern int g_subs_on, g_maxq, g_wide, g_subsize, g_bot_off;
 extern int g_ui_text;       /* classic text interface instead of the graphical one */
 extern int g_pics;          /* cover pictures in the graphical interface */
+extern int g_dlq;           /* download quality: 360 / 480 / 720 */
 void save_config(void);
 void bottom_light(int on);
 

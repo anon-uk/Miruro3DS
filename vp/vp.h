@@ -29,14 +29,17 @@ typedef struct {
 typedef struct {
     void (*log)(const char *line);                       /* diagnostics */
     void (*status)(const char *title, const vp_state *s); /* ~4x per second, for the bottom screen */
-    /* ani3ds additions (optional, may be NULL) */
+    /* Miruro3DS additions (optional, may be NULL) */
     void (*overlay)(u16 *fb, double pts);   /* top framebuffer (rotated 240x400 RGB565) after each new frame */
     void (*tick)(u32 kdown, double pts);    /* once per UI loop iteration, with that iteration's keys */
-    /* subtitle mask for pts: 400 x rows bytes (high nibble text, low nibble outline coverage 0-15); *changed when it differs */
+    /* subtitle mask for pts: vp_sub_w x rows bytes (high nibble text, low nibble outline coverage 0-15); *changed when it differs */
     const u8 *(*sub_mask)(double pts, int *rows, int *changed);
 } vp_ui;
 extern volatile int vp_quit_req;
 extern int vp_max_h;                        /* hls: prefer the largest variant up to this height (default 480) */
+extern int vp_sub_w;                        /* width of the sub_mask masks: 400, or 800 (wide top screen) */
+extern volatile u32 vp_inject_keys;         /* set from tick: keys to act on as if pressed (touch controls) */
+extern volatile double vp_seek_req;         /* set from tick: jump to this position (seconds; < 0 none) */
 extern int vp_debug;                        /* verbose ffmpeg + network logging */            /* set (e.g. from tick) to leave vp_play like B does */
 void vp_set_ui(const vp_ui *ui);
 

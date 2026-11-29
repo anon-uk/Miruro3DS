@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<h2>This project: ani3ds</h2>
+<h2>This project: Miruro3DS</h2>
 
 <br>
 

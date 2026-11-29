@@ -1,5 +1,5 @@
 /*
- * HTTP(S) for ani3ds: libcurl with a shared connection/TLS-session cache.
+ * HTTP(S) for Miruro3DS: libcurl with a shared connection/TLS-session cache.
  * On the 3DS, curl's mbedtls backend would re-parse the CA file for every
  * connection (seconds each), so the CA chain is parsed once and injected.
  */
@@ -150,4 +150,63 @@ char *net_get2(const char *url, const char *referer, const char *origin, long *s
     if (!b.p) { b.p = malloc(1); b.p[0] = 0; }
     if (len) *len = b.n;
     return b.p;
+}
+
+/* ------------------------------------------------------------ downloads to a file */
+typedef struct { FILE *f; volatile int *abort; long long *bytes; } save_t;
+
+static size_t on_file(char *d, size_t sz, size_t n, void *u)
+{
+    save_t *s = u;
+    size_t t = sz * n;
+    if (fwrite(d, 1, t, s->f) != t) return 0;   /* SD card full: curl stops with a write error */
+    if (s->bytes) *s->bytes += t;
+    return t;
+}
+
+static int on_progress(void *u, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un)
+{
+    save_t *s = u;
+    return s->abort && *s->abort;
+}
+
+int net_save(const char *url, const char *referer, const char *origin, const char *path,
+             volatile int *abort, long long *bytes, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) { if (err) snprintf(err, errlen, "cannot write to the SD card"); return -1; }
+    static char fbuf[32768];   /* one download at a time (the download thread) */
+    setvbuf(f, fbuf, _IOFBF, sizeof fbuf);
+    CURL *e = curl_easy_init();
+    if (!e) { fclose(f); if (err) snprintf(err, errlen, "curl init failed"); return -1; }
+    struct curl_slist *hl = NULL;
+    char eb[CURL_ERROR_SIZE] = "";
+    save_t s = { f, abort, bytes };
+    pb_curl_prepare(e);
+    curl_easy_setopt(e, CURLOPT_URL, url);
+    curl_easy_setopt(e, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_file);
+    curl_easy_setopt(e, CURLOPT_WRITEDATA, &s);
+    curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_progress);
+    curl_easy_setopt(e, CURLOPT_XFERINFODATA, &s);
+    curl_easy_setopt(e, CURLOPT_ERRORBUFFER, eb);
+    if (referer && referer[0]) curl_easy_setopt(e, CURLOPT_REFERER, referer);
+    if (origin && origin[0]) {
+        char h[300];
+        snprintf(h, sizeof h, "Origin: %s", origin);
+        hl = curl_slist_append(hl, h);
+        curl_easy_setopt(e, CURLOPT_HTTPHEADER, hl);
+    }
+    CURLcode rc = curl_easy_perform(e);
+    curl_easy_cleanup(e);
+    curl_slist_free_all(hl);
+    int bad = fclose(f) != 0;
+    if (rc != CURLE_OK || bad) {
+        if (err) snprintf(err, errlen, "%s", rc == CURLE_ABORTED_BY_CALLBACK ? "stopped" : bad ? "cannot write to the SD card" : eb[0] ? eb : curl_easy_strerror(rc));
+        remove(path);
+        return rc == CURLE_ABORTED_BY_CALLBACK ? -2 : -1;
+    }
+    return 0;
 }

@@ -1,6 +1,6 @@
 BasicInfo:
-  Title                   : ani3ds
-  ProductCode             : CTR-P-ANI3
+  Title                   : Miruro3DS
+  ProductCode             : CTR-P-MR3D
   Logo                    : Homebrew
 
 RomFs:
@@ -8,7 +8,7 @@ RomFs:
 
 TitleInfo:
   Category                : Application
-  UniqueId                : 0xA3D51
+  UniqueId                : 0xB3D5A
 
 
 Option:
@@ -32,7 +32,7 @@ AccessControlInfo:
   UseExtSaveData                : false # enables ExtData       
   #ExtSaveDataId                : 0x300 # only set this when the ID is different to the UniqueId
 
-  # FS:USER Archive Access Permissions: the SD card only (sdmc:/3ds/ani3ds)
+  # FS:USER Archive Access Permissions: the SD card only (sdmc:/3ds/Miruro3DS)
   FileSystemAccess:
    - DirectSdmc
    - DirectSdmcWrite
@@ -100,7 +100,7 @@ AccessControlInfo:
     InvalidateProcessDataCache: 82
     FlushProcessDataCache: 84
 
-  # Service List: what ani3ds connects to (srvGetServiceHandle names in the binary)
+  # Service List: what Miruro3DS connects to (srvGetServiceHandle names in the binary)
   ServiceAccessControl:
    - APT:U
    - ac:u

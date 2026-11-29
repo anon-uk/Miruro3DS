@@ -1,10 +1,11 @@
 /*
- * ani3ds graphical interface: browse like on miruro.cx - the home page's sections, search,
+ * Miruro3DS graphical interface: browse like on miruro.cx - the home page's sections, search,
  * history and a page per anime with its episodes - with covers and backdrops on both screens.
  *   top screen:    the focused show (backdrop, cover, details, synopsis / the selected episode)
  *   bottom screen: tabs, cover shelves and grids, the episode grid; touch or buttons
  * Page loads run on worker threads (the screens stay live), pictures come from img.c.
- * Playback is the player's (vp.c) with the classic status screen on the bottom (main3ds.c).
+ * Playback is the player's (vp.c) with the touch controls on the bottom (main3ds.c, ctrl.c).
+ * Downloads (dl.c): X on an anime's page queues episodes, the Downloads tab lists and plays them.
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include "img.h"
 #include "net.h"
 #include "overlay.h"
+#include "dl.h"
 
 int g_gui;
 
@@ -90,7 +92,7 @@ static void scr_show(scr_t *s, float a, float b, float view)
 
 /* ------------------------------------------------------------ touch targets of the last frame */
 enum { H_NONE, H_TAB, H_CARD, H_RETRY, H_SBAR, H_RES, H_HIST, H_HDEL, H_SET, H_BACK, H_PLAY, H_MODE, H_EP,
-       H_RANGE, H_YES, H_NO, H_PANEL };
+       H_RANGE, H_YES, H_NO, H_PANEL, H_DL, H_DLALL, H_DROW, H_DDEL };
 typedef struct { short x, y, w, h, id; int a; } hit_t;
 static hit_t g_hits[220];
 static int g_nhits;
@@ -123,7 +125,7 @@ static void toast(const char *m, int bad)
     g_dirty = 1;
 }
 
-enum { M_NONE, M_EXIT, M_HDEL };
+enum { M_NONE, M_EXIT, M_HDEL, M_DL, M_DDEL };
 static int g_modal, g_modal_arg;
 static char g_modal_text[200];
 
@@ -239,7 +241,7 @@ static void job_free(job_t *j)
 }
 
 /* ------------------------------------------------------------ state */
-enum { TAB_HOME, TAB_SEARCH, TAB_HISTORY, TAB_SETTINGS, TAB_N };
+enum { TAB_HOME, TAB_SEARCH, TAB_HISTORY, TAB_DOWNLOADS, TAB_SETTINGS, TAB_N };
 static int g_tab;
 
 /* home: "continue watching" (history) + the site's sections */
@@ -271,8 +273,18 @@ static int g_hsel;
 static scr_t g_hist_sy;
 
 /* settings tab */
-enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
+enum { ST_MODE, ST_SUBS, ST_MAXQ, ST_DLQ, ST_WIDE, ST_SUBSIZE, ST_PICS, ST_UI, ST_N };
 static int g_ssel;
+
+/* downloads tab */
+static int g_dsel;
+static scr_t g_dl_sy;
+static unsigned g_dl_ver;
+/* the anime page's episodes that are downloaded (state + 1, 0 none), rebuilt when the list changes */
+static unsigned char *g_epdl;
+static int g_epdl_n;
+static unsigned g_epdl_ver = ~0u;
+static char g_epdl_key[128];
 
 /* the anime page */
 static int g_in_show, g_show_st;   /* 1 loading, 2 loaded, -1 failed */
@@ -695,6 +707,13 @@ static void set_change(int i, int v)   /* v: option 0 / 1, or -1 / +1 for the si
     case ST_MODE: strcpy(g_mode, v == 2 ? (strcmp(g_mode, "sub") ? "sub" : "dub") : v ? "dub" : "sub"); break;
     case ST_SUBS: g_subs_on = v == 2 ? !g_subs_on : !v; break;
     case ST_MAXQ: g_maxq = v == 2 ? (g_maxq == 480 ? 720 : 480) : v ? 720 : 480; break;
+    case ST_DLQ: {   /* v: 5-7 a choice, -1 / +1 a step */
+        static const int q[3] = { 360, 480, 720 };
+        int i = g_dlq <= 360 ? 0 : g_dlq <= 480 ? 1 : 2;
+        i = v >= 5 ? v - 5 : (i + v + 3) % 3;
+        g_dlq = q[i];
+        break;
+    }
     case ST_WIDE: g_wide = v == 2 ? !g_wide : v; gx_set_wide(g_wide); break;
     case ST_SUBSIZE:
         overlay_set_size(v == 2 ? 100 : g_subsize + v * 25);
@@ -794,8 +813,8 @@ static void backdrop(const anime_t *a)
 static void top_bar(const char *section)
 {
     gx_vgrad(0, 0, TOP_W, 22, RGBA(C_BG, 170), RGBA(C_BG, 0));
-    gx_text(10, 3, S_SMALL, RGB(C_ACC), "ani3ds");
-    if (section && *section) gx_text(14 + gx_text_w("ani3ds", S_SMALL), 3, S_SMALL, RGB(C_SUB), section);
+    gx_text(10, 3, S_SMALL, RGB(C_ACC), "Miruro3DS");
+    if (section && *section) gx_text(14 + gx_text_w("Miruro3DS", S_SMALL), 3, S_SMALL, RGB(C_SUB), section);
     time_t t = time(NULL);
     struct tm *tm = gmtime(&t);
     char clk[8] = "";
@@ -833,7 +852,7 @@ static void top_empty(const char *section, const char *l1, const char *l2)
 {
     gx_vgrad(0, 0, TOP_W, SCR_H, RGB(0x15142a), RGB(C_BG));
     top_bar(section);
-    gx_text_c(TOP_W / 2, 92, 0.9f, RGB(C_ACC), "ani3ds");
+    gx_text_c(TOP_W / 2, 92, 0.9f, RGB(C_ACC), "Miruro3DS");
     if (l1) gx_text_c(TOP_W / 2, 132, S_BODY, RGB(C_TEXT), l1);
     if (l2) gx_text_c(TOP_W / 2, 152, S_SMALL, RGB(C_SUB), l2);
 }
@@ -843,7 +862,7 @@ static void top_settings(void)
     gx_vgrad(0, 0, TOP_W, SCR_H, RGB(0x15142a), RGB(C_BG));
     top_bar("Settings");
     float y = 30;
-    gx_text(16, y, S_TITLE, RGB(C_TEXT), "ani3ds " VERSION);
+    gx_text(16, y, S_TITLE, RGB(C_TEXT), "Miruro3DS " VERSION);
     y += gx_line_h(S_TITLE);
     gx_text(16, y, S_SMALL, RGB(C_SUB), "ani-cli for the New 3DS \xc2\xb7 source: miruro.cx \xc2\xb7 GPL-3.0");
     y += gx_line_h(S_SMALL) + 10;
@@ -851,9 +870,10 @@ static void top_settings(void)
         "Browsing", "D-pad / Circle Pad move, A open, B back, L / R tabs, X search",
         "", "Y: refresh (Home), remove (History); SELECT: classic interface",
         "", "Touch: tap to select, tap again to open, drag to scroll",
-        "Anime page", "A play the selected episode, Y overview / episode, L / R +100 episodes",
-        "Playback", "A pause, B stop, Left / Right 10 s, L / R 1 min, X next episode",
-        "", "Y subtitles, Up / Down subtitle size, START go to a minute, SELECT bottom screen off / on",
+        "Anime page", "A play the selected episode, X download, Y overview / episode, L / R +100",
+        "Downloads", "A play (no Wi-Fi needed), Y delete; quality: Settings \xc2\xb7 Download quality",
+        "Playback", "Touch controls on the bottom screen; A pause, B stop, Left / Right 10 s, L / R 1 min",
+        "", "X next, Y subtitles, Up / Down text size, ZL / ZR volume, SELECT bottom screen off / on",
     };
     for (size_t i = 0; i < sizeof help / sizeof *help; i += 2) {
         if (help[i][0]) { y += 4; gx_text(16, y, S_SMALL, RGB(C_ACC), help[i]); }
@@ -926,7 +946,7 @@ static void top_show(void)
 /* ------------------------------------------------------------ bottom screen */
 static void tab_bar(void)
 {
-    static const char *const names[TAB_N] = { "Home", "Search", "History", "Settings" };
+    static const char *const names[TAB_N] = { "Home", "Search", "History", "Downloads", "Settings" };
     gx_rect(0, 0, BOT_W, TAB_H, RGB(C_PANEL));
     gx_rect(0, TAB_H, BOT_W, 1, RGB(C_LINE));
     float w = (BOT_W - 24) / (float)TAB_N;
@@ -935,7 +955,8 @@ static void tab_bar(void)
     for (int i = 0; i < TAB_N; i++) {
         float x = 12 + w * i, cx = x + w / 2;
         int on = i == g_tab;
-        gx_text_c(cx, 6, S_BODY, RGB(on ? C_TEXT : C_DIM), names[i]);
+        gx_text_c(cx, 7, S_SMALL, RGB(on ? C_TEXT : C_DIM), names[i]);
+        if (i == TAB_DOWNLOADS && dl_active()) gx_circle(cx + gx_text_w(names[i], S_SMALL) / 2 + 4, 9, 2.5f, RGB(C_ACC));
         if (on) gx_rrect(cx - 14, TAB_H - 4, 28, 3, 1.5f, RGB(C_ACC));
         hit(x, 0, w, TAB_H, H_TAB, i);
     }
@@ -1018,6 +1039,209 @@ static void bot_search(void)
     if (g_res_more) spinner(BOT_W / 2, gy + ((g_nres + 3) / 4) * (GRID_H + 8) + 20, 9, C_ACC);
 }
 
+/* ------------------------------------------------------------ downloads */
+static void dl_anime(const dl_t *d, anime_t *a)   /* the show of a download, as an entry */
+{
+    memset(a, 0, sizeof *a);
+    snprintf(a->id, sizeof a->id, "%s", d->id);
+    snprintf(a->al, sizeof a->al, "%s", d->al);
+    snprintf(a->title, sizeof a->title, "%s", d->show);
+    snprintf(a->cover, sizeof a->cover, "%s", d->cover);
+    a->color = d->color;
+}
+
+static void fmt_size(char *o, size_t cap, long long b)
+{
+    if (b >= 1000LL * 1000 * 1000) snprintf(o, cap, "%.1f GB", b / 1e9);
+    else snprintf(o, cap, "%lld MB", (b + 500000) / 1000000);
+}
+
+/* "Downloaded · 120 MB", "42 % · 60 MB", "Waiting", "Failed: ..." */
+static void dl_status(const dl_t *d, char *o, size_t cap, u32 *col)
+{
+    char sz[24];
+    fmt_size(sz, sizeof sz, d->bytes);
+    switch (d->state) {
+    case DL_DONE: snprintf(o, cap, "Downloaded \xc2\xb7 %s", sz); *col = RGB(0x5bd69a); break;
+    case DL_RUNNING:
+        if (d->total) snprintf(o, cap, "%d %% \xc2\xb7 %s", d->done * 100 / d->total, sz);
+        else snprintf(o, cap, "Starting\xe2\x80\xa6");
+        *col = RGB(C_ACC);
+        break;
+    case DL_FAILED: snprintf(o, cap, "Failed: %s", d->err[0] ? d->err : "?"); *col = RGB(C_RED); break;
+    default: snprintf(o, cap, d->total ? "Waiting \xc2\xb7 %d %%" : "Waiting", d->total ? d->done * 100 / d->total : 0); *col = RGB(C_DIM); break;
+    }
+}
+
+static void ep_dl_refresh(void)
+{
+    char key[128];
+    snprintf(key, sizeof key, "%s|%s|%s|%d", g_show.al, g_show.id, g_mode, g_neps);
+    if (g_epdl_ver == dl_version() && !strcmp(key, g_epdl_key) && g_epdl_n == g_neps) return;
+    g_epdl_ver = dl_version();
+    snprintf(g_epdl_key, sizeof g_epdl_key, "%s", key);
+    free(g_epdl);
+    g_epdl = g_neps > 0 ? calloc(g_neps, 1) : NULL;
+    g_epdl_n = g_epdl ? g_neps : 0;
+    int n = dl_count();
+    for (int j = 0; j < n && g_epdl; j++) {
+        dl_t d;
+        if (!dl_get(j, &d) || strcmp(d.mode, g_mode)) continue;
+        if (d.al[0] && g_show.al[0] ? strcmp(d.al, g_show.al) : strcmp(d.id, g_show.id)) continue;
+        for (int i = 0; i < g_neps; i++)
+            if (!strcmp(g_eps[i].num, d.ep)) { g_epdl[i] = (unsigned char)(d.state + 1); break; }
+    }
+}
+
+static int ep_dl(int i) { return g_epdl && i >= 0 && i < g_epdl_n ? g_epdl[i] - 1 : -1; }
+
+static void ask_download(void)
+{
+    if (g_show_st != 2 || g_esel >= g_neps) return;
+    if (!g_show.id[0]) { toast("Open the anime from Home or Search to download", 1); return; }
+    char t[200];
+    snprintf(t, sizeof t, "Download in %s, %dp (Settings)", strcmp(g_mode, "dub") ? "sub" : "dub", g_dlq);
+    modal(M_DL, g_esel, t);
+}
+
+static void download(int from, int all)
+{
+    int queued = 0, n = all ? g_neps - from : 1;
+    for (int i = from; i < from + n && i < g_neps; i++) {
+        int r = dl_add(&g_show, &g_eps[i], g_mode, g_dlq);
+        if (r == 0) queued++;
+        else { toast(r == -2 ? "The download list is full" : "Cannot download this", 1); return; }
+    }
+    char t[120];
+    if (queued > 1) snprintf(t, sizeof t, "%d episodes queued \xc2\xb7 see Downloads", queued);
+    else if (queued) snprintf(t, sizeof t, "Episode %s queued \xc2\xb7 see Downloads", g_eps[from].num);
+    else snprintf(t, sizeof t, "Already in Downloads");
+    toast(t, 0);
+}
+
+static int ep_cmp(const void *a, const void *b)
+{
+    double x = atof(((const episode_t *)a)->num), y = atof(((const episode_t *)b)->num);
+    return x < y ? -1 : x > y;
+}
+
+/* play download i; the show's other downloaded episodes become its episode list (X: next) */
+static void dl_play(int i)
+{
+    dl_t d;
+    if (!dl_get(i, &d)) return;
+    if (d.state == DL_FAILED) { dl_retry(i); toast("Trying again\xe2\x80\xa6", 0); return; }
+    if (d.state != DL_DONE) { toast(d.state == DL_RUNNING ? "Still downloading" : "Waiting to download", 0); return; }
+    int n = dl_count(), k = 0;
+    episode_t *v = calloc(n ? n : 1, sizeof *v);
+    if (!v) return;
+    for (int j = 0; j < n; j++) {
+        dl_t e;
+        if (!dl_get(j, &e) || e.state != DL_DONE || strcmp(e.mode, d.mode)) continue;
+        if (d.al[0] && e.al[0] ? strcmp(d.al, e.al) : strcmp(d.id, e.id)) continue;
+        snprintf(v[k].num, sizeof v[k].num, "%s", e.ep);
+        snprintf(v[k].title, sizeof v[k].title, "%s", e.eptitle);
+        v[k].desc = "";
+        k++;
+    }
+    qsort(v, k, sizeof *v, ep_cmp);
+    int ei = 0;
+    for (int j = 0; j < k; j++) if (!strcmp(v[j].num, d.ep)) ei = j;
+    anime_t a;
+    dl_anime(&d, &a);
+    info_t *in = info_find(&a);
+    g_show = in && in->ok ? in->a : a;
+    free(g_eps);
+    g_eps = v;
+    g_neps = k;
+    g_show_st = 0;   /* not an opened anime page */
+    char mode[8];
+    snprintf(mode, sizeof mode, "%s", g_mode);
+    snprintf(g_mode, sizeof g_mode, "%s", d.mode);
+    char msg[256] = "";
+    int r;
+    for (;;) {
+        r = play_episode(ei, msg, sizeof msg);
+        if (r == 1 && ei + 1 < g_neps) { ei++; continue; }
+        break;
+    }
+    snprintf(g_mode, sizeof g_mode, "%s", mode);
+    g_busy = NULL;
+    if (g_bot_off) { g_bot_off = 0; bottom_light(1); }
+    build_shelves();
+    toast(msg, r < 0);
+}
+
+static void bot_downloads(void)
+{
+    float top = TAB_H + 1, y0 = top + 6 - g_dl_sy.v;
+    int n = dl_count();
+    if (!n) {
+        gx_text_c(BOT_W / 2, 92, S_BODY, RGB(C_SUB), "No downloads yet");
+        gx_text_c(BOT_W / 2, 114, S_SMALL, RGB(C_DIM), "On an anime's page, X downloads episodes");
+        gx_text_c(BOT_W / 2, 132, S_SMALL, RGB(C_DIM), "to watch them without Wi-Fi");
+        return;
+    }
+    if (g_dsel >= n) g_dsel = n - 1;
+    for (int i = 0; i < n; i++) {
+        float y = y0 + i * HROW_H;
+        if (y > SCR_H || y + HROW_H < top) continue;
+        dl_t d;
+        if (!dl_get(i, &d)) continue;
+        anime_t a;
+        dl_anime(&d, &a);
+        int f = i == g_dsel;
+        gx_rrect(8, y, BOT_W - 16, HROW_H - 6, 8, RGB(f ? C_PANEL2 : C_PANEL));
+        if (f) gx_rrect(8, y + 10, 3, HROW_H - 26, 1.5f, RGB(C_ACC));
+        cover(&a, 16, y + 4, 33, HROW_H - 14);
+        float tw = BOT_W - 58 - 46;
+        gx_text_fit(58, y + 5, S_SMALL, RGB(C_TEXT), d.show, tw);
+        char e[200];
+        snprintf(e, sizeof e, "Episode %s \xc2\xb7 %s%s%s", d.ep, strcmp(d.mode, "dub") ? "Sub" : "Dub",
+                 d.height > 0 ? " \xc2\xb7 " : "", "");
+        if (d.height > 0) snprintf(e + strlen(e), sizeof e - strlen(e), "%dp", d.height);
+        gx_text_fit(58, y + 21, S_TINY, RGB(C_SUB), e, tw);
+        u32 col;
+        dl_status(&d, e, sizeof e, &col);
+        gx_text_fit(58, y + 36, S_TINY, col, e, tw);
+        if (d.state == DL_RUNNING && d.total) {   /* progress bar */
+            gx_rrect(58 + tw * 0.62f, y + 40, tw * 0.38f, 4, 2, RGB(C_LINE));
+            gx_rrect(58 + tw * 0.62f, y + 40, tw * 0.38f * d.done / d.total, 4, 2, RGB(C_ACC));
+            g_anim = 1;
+        }
+        float bx = BOT_W - 44;   /* delete */
+        gx_circle(bx + 16, y + (HROW_H - 6) / 2, 11, RGB(f ? C_PANEL : C_PANEL2));
+        gx_text_c(bx + 16, y + (HROW_H - 6) / 2 - 8, S_BODY, RGB(C_DIM), "\xc3\x97");
+        hit(8, y, BOT_W - 60, HROW_H - 6, H_DROW, i);
+        hit(bx, y, 36, HROW_H - 6, H_DDEL, i);
+    }
+}
+
+static void ask_dl_remove(int i)
+{
+    dl_t d;
+    if (!dl_get(i, &d)) return;
+    char t[260];
+    snprintf(t, sizeof t, d.state == DL_DONE ? "Delete episode %s of \"%s\" from the SD card?" : "Cancel episode %s of \"%s\"?", d.ep, d.show);
+    modal(M_DDEL, i, t);
+}
+
+static void top_downloads(void)
+{
+    dl_t d;
+    if (!dl_get(g_dsel, &d)) {
+        top_empty("Downloads", "No downloads yet", "X on an anime's page downloads episodes");
+        return;
+    }
+    anime_t a;
+    dl_anime(&d, &a);
+    char note[160], st[120];
+    u32 col;
+    dl_status(&d, st, sizeof st, &col);
+    snprintf(note, sizeof note, "Episode %s \xc2\xb7 %s", d.ep, st);
+    top_entry(details(&a), "Downloads", note);
+}
+
 static void bot_history(void)
 {
     float top = TAB_H + 1, y0 = top + 6 - g_hist_sy.v;
@@ -1058,9 +1282,9 @@ static void seg2(float x, float y, float w, const char *a, const char *b, int fi
 static void bot_settings(void)
 {
     static const char *const names[ST_N] = {
-        "Audio", "Subtitles", "Max quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
+        "Audio", "Subtitles", "Max quality", "Download quality", "Top screen", "Subtitle size", "Cover pictures", "Interface",
     };
-    float y = TAB_H + 9, rh = 28;
+    float y = TAB_H + 6, rh = 25.5f;
     for (int i = 0; i < ST_N; i++, y += rh) {
         int f = i == g_ssel;
         if (f) gx_rrect(4, y - 2, BOT_W - 8, rh - 1, 8, RGB(C_PANEL));
@@ -1071,6 +1295,18 @@ static void bot_settings(void)
         case ST_SUBS: seg2(x, y, 62, "On", "Off", g_subs_on, i); break;
         case ST_MAXQ: seg2(x, y, 62, "480p", "720p", g_maxq == 480, i); break;
         case ST_WIDE: seg2(x, y, 62, "400 px", "800 px", !g_wide, i); break;
+        case ST_DLQ: {   /* three choices */
+            static const char *const nm[3] = { "360p", "480p", "720p" };
+            int sel = g_dlq <= 360 ? 0 : g_dlq <= 480 ? 1 : 2;
+            float w = 124 / 3.0f;
+            gx_rrect(x, y, 124, 22, 11, RGB(C_PANEL2));
+            gx_rrect(x + sel * w, y, w, 22, 11, RGB(C_ACC));
+            for (int k = 0; k < 3; k++) {
+                gx_text_c(x + k * w + w / 2, y + 4, S_SMALL, RGB(k == sel ? C_TEXT : C_SUB), nm[k]);
+                hit(x + k * w, y, w, 22, H_SET, i << 4 | (5 + k));
+            }
+            break;
+        }
         case ST_SUBSIZE: {
             char t[16];
             snprintf(t, sizeof t, "%d%%", g_subsize);
@@ -1095,6 +1331,7 @@ static void bot_settings(void)
 static void bot_show(void)
 {
     float top = 68, y0 = top + 2 - g_ep_sy.v;
+    if (g_show_st == 2) ep_dl_refresh();
     if (g_show_st == 2) {
         int end = g_erange + EP_RANGE < g_neps ? g_erange + EP_RANGE : g_neps;
         float m = (BOT_W - EP_COLS * EP_W - (EP_COLS - 1) * 5) / 2.0f;
@@ -1108,6 +1345,8 @@ static void bot_show(void)
             if (i == g_last_idx && !sel) gx_frame_rr(x, y, EP_W, EP_H, 6, 1.5f, RGB(C_ACC));
             u32 fg = sel ? RGB(C_TEXT) : e->filler ? RGB(C_ORANGE) : seen ? RGB(C_DIM) : RGB(C_TEXT);
             gx_text_c(x + EP_W / 2, y + 5, S_SMALL, fg, e->num);
+            int ds = ep_dl(i);   /* downloaded: green dot, queued / loading: accent */
+            if (ds >= 0 && ds != DL_FAILED) gx_circle(x + EP_W - 6, y + 6, 2.5f, RGB(ds == DL_DONE ? 0x5bd69a : sel ? C_TEXT : C_ACC));
             hit(x, y, EP_W, EP_H, H_EP, i);
         }
     } else if (g_show_st == 1) {
@@ -1144,6 +1383,18 @@ static void bot_show(void)
         gx_tri(22, 42, 22, 56, 33, 49, RGB(C_TEXT));
         gx_text(38, 41, S_BODY, RGB(C_TEXT), t);
         hit(10, 36, pw, 26, H_PLAY, 0);
+        {   /* download the selected episode (X) */
+            float dx = 10 + pw + 6, cx = dx + 13, cy = 49;
+            int ds = ep_dl(g_esel);
+            u32 bg = ds == DL_DONE ? RGB(0x1f4a37) : ds == DL_FAILED ? RGB(0x4a1a26) : RGB(C_PANEL2);
+            gx_circle(cx, cy, 13, bg);
+            u32 fg = ds == DL_DONE ? RGB(0x5bd69a) : ds == DL_QUEUED || ds == DL_RUNNING ? RGB(C_ACC) : RGB(C_TEXT);
+            gx_rect(cx - 1.5f, cy - 7, 3, 7, fg);
+            gx_tri(cx - 5, cy - 1, cx + 5, cy - 1, cx, cy + 5, fg);
+            gx_rect(cx - 6, cy + 7, 12, 2, fg);
+            if (ds == DL_RUNNING) g_anim = 1;
+            hit(dx, 36, 26, 26, H_DL, 0);
+        }
         if (g_neps > EP_RANGE) {   /* 1-100, 101-200 ... */
             char r[32];
             int end = g_erange + EP_RANGE < g_neps ? g_erange + EP_RANGE : g_neps;
@@ -1184,7 +1435,28 @@ static void overlays(void)
         gx_text_fit(x + 14, y + 6, S_SMALL, RGB(C_TEXT), g_toast, w - 28);
         g_anim = 1;
     } else g_toast[0] = 0;
-    if (g_modal) {
+    if (g_modal == M_DL) {
+        gx_rect(0, 0, BOT_W, SCR_H, RGBA(0x000000, 170));
+        gx_rrect(20, 50, BOT_W - 40, 140, 12, RGB(C_PANEL2));
+        char t[64];
+        snprintf(t, sizeof t, "Download episodes");
+        gx_text_c(BOT_W / 2, 62, S_H, RGB(C_TEXT), t);
+        gx_text_c(BOT_W / 2, 84, S_SMALL, RGB(C_SUB), g_modal_text);
+        int i = g_modal_arg < g_neps ? g_modal_arg : 0;
+        char a[48], b[64];
+        snprintf(a, sizeof a, "A  Episode %s", g_neps ? g_eps[i].num : "");
+        snprintf(b, sizeof b, "Y  Episodes %sâ%s", g_neps ? g_eps[i].num : "", g_neps ? g_eps[g_neps - 1].num : "");
+        gx_rrect(32, 108, BOT_W - 64, 28, 14, RGB(C_ACC));
+        gx_text_c(BOT_W / 2, 113, S_BODY, RGB(C_TEXT), a);
+        gx_rrect(32, 142, BOT_W / 2 - 36, 28, 14, RGB(C_PANEL));
+        gx_text_c(32 + (BOT_W / 2 - 36) / 2, 147, S_SMALL, RGB(i + 1 < g_neps ? C_TEXT : C_DIM), b);
+        gx_rrect(BOT_W / 2 + 4, 142, BOT_W / 2 - 36, 28, 14, RGB(C_PANEL));
+        gx_text_c(BOT_W / 2 + 4 + (BOT_W / 2 - 36) / 2, 147, S_SMALL, RGB(C_TEXT), "B  Cancel");
+        g_nhits = 0;
+        hit(32, 108, BOT_W - 64, 28, H_YES, 0);
+        hit(32, 142, BOT_W / 2 - 36, 28, H_DLALL, 0);
+        hit(BOT_W / 2 + 4, 142, BOT_W / 2 - 36, 28, H_NO, 0);
+    } else if (g_modal) {
         gx_rect(0, 0, BOT_W, SCR_H, RGBA(0x000000, 170));
         gx_rrect(24, 64, BOT_W - 48, 112, 12, RGB(C_PANEL2));
         gx_text_wrap(40, 78, S_BODY, RGB(C_TEXT), g_modal_text, BOT_W - 80, 3);
@@ -1239,6 +1511,9 @@ static void render(void)
             top_entry(details(&g_cont[g_hsel]), "History", note);
         } else top_empty("History", "Nothing watched yet", NULL);
         break;
+    case TAB_DOWNLOADS:
+        top_downloads();
+        break;
     default:
         top_settings();
         break;
@@ -1253,6 +1528,7 @@ static void render(void)
         case TAB_HOME: bot_home(); break;
         case TAB_SEARCH: bot_search(); break;
         case TAB_HISTORY: bot_history(); break;
+        case TAB_DOWNLOADS: bot_downloads(); break;
         default: bot_settings(); break;
         }
         tab_bar();
@@ -1358,6 +1634,8 @@ static void do_modal(int yes)
     g_dirty = 1;
     if (!yes) return;
     if (m == M_EXIT) g_quit_gui = 1;
+    if (m == M_DL) download(a, yes == 2);
+    if (m == M_DDEL) { dl_remove(a); if (g_dsel >= dl_count() && g_dsel > 0) g_dsel--; }
     if (m == M_HDEL && a >= 0 && a < g_nhist) {
         memmove(&g_hist[a], &g_hist[a + 1], (g_nhist - a - 1) * sizeof g_hist[0]);
         g_nhist--;
@@ -1383,6 +1661,10 @@ static void tap(int x, int y)
     switch (h->id) {
     case H_YES: do_modal(1); break;
     case H_NO: do_modal(0); break;
+    case H_DLALL: if (g_modal_arg + 1 < g_neps) do_modal(2); break;
+    case H_DL: ask_download(); break;
+    case H_DROW: if (g_dsel == a) dl_play(a); else g_dsel = a; break;
+    case H_DDEL: g_dsel = a; ask_dl_remove(a); break;
     case H_TAB: g_tab = a; break;
     case H_CARD: {
         int r = a >> 8, i = a & 255;
@@ -1399,7 +1681,7 @@ static void tap(int x, int y)
     case H_SET: {
         int row = a >> 4, o = a & 15;
         g_ssel = row;
-        set_change(row, o == 2 ? -1 : o == 3 ? 1 : o == 4 ? 2 : o);
+        set_change(row, o >= 5 ? o : o == 2 ? -1 : o == 3 ? 1 : o == 4 ? 2 : o);
         break;
     }
     case H_BACK: show_close(); break;
@@ -1440,6 +1722,7 @@ static void touch(u32 kd, u32 kh, u32 ku)
         }
         case TAB_SEARCH: g_t.v = &g_res_sy; break;
         case TAB_HISTORY: g_t.v = &g_hist_sy; break;
+        case TAB_DOWNLOADS: g_t.v = &g_dl_sy; break;
         }
         if (g_t.v) g_t.bv = g_t.v->v;
         if (g_t.h) g_t.bh = g_t.h->v;
@@ -1509,14 +1792,25 @@ static void keys_history(u32 k)
     if (k & KEY_Y) ask_remove(g_hsel);
 }
 
+static void keys_downloads(u32 k)
+{
+    int n = dl_count();
+    if (!n) return;
+    if ((k & KEY_DOWN) && g_dsel + 1 < n) g_dsel++;
+    if ((k & KEY_UP) && g_dsel > 0) g_dsel--;
+    if (k & (KEY_UP | KEY_DOWN)) scr_show(&g_dl_sy, g_dsel * HROW_H, (g_dsel + 1) * HROW_H + 12, SCR_H - TAB_H - 1);
+    if (k & KEY_A) dl_play(g_dsel);
+    if (k & KEY_Y) ask_dl_remove(g_dsel);
+}
+
 static void keys_settings(u32 k)
 {
     if ((k & KEY_DOWN) && g_ssel + 1 < ST_N) g_ssel++;
     if ((k & KEY_UP) && g_ssel > 0) g_ssel--;
-    if (g_ssel == ST_SUBSIZE) {
+    if (g_ssel == ST_SUBSIZE || g_ssel == ST_DLQ) {
         if (k & KEY_LEFT) set_change(g_ssel, -1);
         if (k & KEY_RIGHT) set_change(g_ssel, 1);
-        if (k & KEY_A) set_change(g_ssel, 2);
+        if (k & KEY_A) set_change(g_ssel, g_ssel == ST_DLQ ? 1 : 2);
         return;
     }
     if (k & KEY_LEFT) set_change(g_ssel, 0);
@@ -1547,20 +1841,23 @@ static void keys(u32 kd, u32 kh)
     g_dirty = 1;
     if (g_modal) {
         if (k & KEY_A) do_modal(1);
+        else if ((k & KEY_Y) && g_modal == M_DL) { if (g_modal_arg + 1 < g_neps) do_modal(2); }
         else if (k & (KEY_B | KEY_START)) do_modal(0);
         return;
     }
     if (k & KEY_SELECT) { set_change(ST_UI, 2); return; }   /* classic interface */
+    if ((k & KEY_X) && g_in_show) { ask_download(); return; }
     if (k & KEY_X) { ask_search(); return; }
     if (g_in_show) { keys_show(k); return; }
     if (k & KEY_L) g_tab = (g_tab + TAB_N - 1) % TAB_N;
     if (k & KEY_R) g_tab = (g_tab + 1) % TAB_N;
-    if (k & KEY_START) { modal(M_EXIT, 0, "Leave ani3ds?"); return; }
+    if (k & KEY_START) { modal(M_EXIT, 0, "Leave Miruro3DS?"); return; }
     if ((k & KEY_B) && g_tab != TAB_HOME) { g_tab = TAB_HOME; return; }
     switch (g_tab) {
     case TAB_HOME: keys_home(k); break;
     case TAB_SEARCH: keys_search(k); break;
     case TAB_HISTORY: keys_history(k); break;
+    case TAB_DOWNLOADS: keys_downloads(k); break;
     default: keys_settings(k); break;
     }
 }
@@ -1603,6 +1900,7 @@ static int animate(void)
         break;
     case TAB_SEARCH: m |= scr_step(&g_res_sy, res_max()); break;
     case TAB_HISTORY: m |= scr_step(&g_hist_sy, hist_max()); break;
+    case TAB_DOWNLOADS: m |= scr_step(&g_dl_sy, 12 + dl_count() * HROW_H - (SCR_H - TAB_H - 1)); break;
     }
     return m;
 }
@@ -1671,6 +1969,7 @@ int gui_run(void)
         if (animate()) g_dirty = 1;
         info_tick();
         res_more_tick();
+        if (dl_version() != g_dl_ver) { g_dl_ver = dl_version(); g_dirty = 1; }
         if (now_ms() - g_last_draw > 15000) g_dirty = 1;   /* the clock */
         if (g_dirty || g_anim) render();
         else gspWaitForVBlank();

@@ -25,6 +25,7 @@
 
 #define TOP_W 400
 #define TOP_H 240
+#define SUB_TEX_H 256
 #define SIG_N 240
 #define VRING 6                 /* decoded frames waiting for display */
 #define NBUF 20                 /* NDSP wave buffers */
@@ -47,6 +48,9 @@ static const vp_ui *g_ui;
 void vp_set_ui(const vp_ui *ui) { g_ui = ui; }
 volatile int vp_quit_req;
 int vp_max_h = 480;   /* hls: largest variant height to prefer (smallest variant if none fits) */
+int vp_sub_w = 400;
+volatile u32 vp_inject_keys;
+volatile double vp_seek_req = -1;
 double vp_start_at;
 int vp_wide;
 int vp_gain = 100;
@@ -135,7 +139,8 @@ typedef struct {
     double av_sum, av_min, av_max; int nav;               /* debug: audio clock minus shown frame time */
     volatile double late;       /* how far the picture on screen is behind the audio clock (s) */
     int catching_up, n_skipped_dec, skip_to_key;
-    C3D_Tex stex;               /* subtitle text, 512x128 RGBA8 */
+    C3D_Tex stex;               /* subtitle text, (512 | 1024) x 256 RGBA8 */
+    int sw, stw;                /* subtitle mask width (400 / 800) and texture width */
 } vp_ctx;
 
 static void pq_push(vp_ctx *c, pqueue *q, AVPacket *p)
@@ -962,11 +967,11 @@ static void audio_thread(void *arg)
 static void sub_upload(vp_ctx *c, const u8 *m, int rows)
 {
     u32 *d = (u32 *)c->stex.data;
-    memset(d, 0, 512 * 128 * 4);
-    for (int y = 0; y < rows && y < 128; y++) {
-        int rb = (y >> 3) * 64 * 64 + (((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3));
-        for (int x = 0; x < 400; x++) {
-            u8 v = m[y * 400 + x];
+    memset(d, 0, c->stw * SUB_TEX_H * 4);
+    for (int y = 0; y < rows && y < SUB_TEX_H; y++) {
+        int rb = (y >> 3) * (c->stw / 8) * 64 + (((y & 1) << 1) | ((y & 2) << 2) | ((y & 4) << 3));
+        for (int x = 0; x < c->sw; x++) {
+            u8 v = m[y * c->sw + x];
             if (!v) continue;
             /* white text over a black outline, both with coverage as alpha (anti-aliased edges) */
             u32 t = v >> 4, o = v & 15, a = t > o ? t : o, g = 255 * t / a;
@@ -1022,12 +1027,14 @@ static void gpu_draw(vp_ctx *c, int slot, double pts)
     if (c->stex_ok && g_ui && g_ui->sub_mask) {
         int rows = 0, changed = 0;
         const u8 *m = g_ui->sub_mask(pts, &rows, &changed);
-        if (rows > 128) rows = 128;
+        if (rows > SUB_TEX_H) rows = SUB_TEX_H;
         if (changed) sub_upload(c, m, rows);
         if (m && rows > 0) {
-            Tex3DS_SubTexture st = { 400, (u16)rows, 0, 1.0f, 400.0f / 512, 1.0f - rows / 128.0f };
+            /* an 800 px mask (wide mode) is drawn at half scale: the 400 px coordinates map to 800 pixels */
+            float k = (float)TOP_W / c->sw;
+            Tex3DS_SubTexture st = { (u16)c->sw, (u16)rows, 0, 1.0f, (float)c->sw / c->stw, 1.0f - (float)rows / SUB_TEX_H };
             C2D_Image img = { &c->stex, &st };
-            C2D_DrawImageAt(img, 0, TOP_H - 4 - rows, 0.6f, NULL, 1, 1);
+            C2D_DrawImageAt(img, 0, TOP_H - 4 - rows * k, 0.6f, NULL, k, k);
         }
     }
     C3D_FrameEnd(0);
@@ -1220,8 +1227,9 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     const AVInputFormat *ifmt = NULL;
     const char *path_end = url + strcspn(url, "?#");
     int is_m3u8 = path_end - url > 5 && !strncmp(path_end - 5, ".m3u8", 5);
+    int local = !strncmp(url, "file:", 5);   /* a download on the SD card */
     if (is_m3u8 || strstr(url, "m3u8")) {
-        open_url = hls_choose(url);
+        if (!local) open_url = hls_choose(url);
         ifmt = av_find_input_format("hls");
     }
     c->fmt = avformat_alloc_context();
@@ -1233,6 +1241,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     /* hls would try to reuse the previous segment's connection through ffmpeg's own http
      * protocol (not built here); the fallback then leaks one stream (1.5 MB + a thread) per segment */
     av_dict_set(&opts, "http_persistent", "0", 0);
+    /* local playlists point at file: segments and keys (.ts / .m4s / .key ...) */
+    if (local) av_dict_set(&opts, "allowed_extensions", "ALL", 0);
     int r = avformat_open_input(&c->fmt, open_url ? open_url : url, ifmt, &opts);
     av_dict_free(&opts);
     if (r < 0) {
@@ -1346,9 +1356,12 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
                 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
         c->gpu_ok = 1;
     }
-    if (C3D_TexInit(&c->stex, 512, 128, GPU_RGBA8)) {
-        C3D_TexSetFilter(&c->stex, GPU_NEAREST, GPU_NEAREST);
-        memset(c->stex.data, 0, 512 * 128 * 4);
+    c->sw = vp_sub_w > TOP_W && c->scr_w > TOP_W ? 2 * TOP_W : TOP_W;
+    c->stw = c->sw > 512 ? 1024 : 512;
+    if (C3D_TexInit(&c->stex, c->stw, SUB_TEX_H, GPU_RGBA8)) {
+        /* 1:1 at 400 px; in wide mode linear filtering keeps the half-scale vertical step smooth */
+        C3D_TexSetFilter(&c->stex, c->sw > TOP_W ? GPU_LINEAR : GPU_NEAREST, c->sw > TOP_W ? GPU_LINEAR : GPU_NEAREST);
+        memset(c->stex.data, 0, c->stw * SUB_TEX_H * 4);
         C3D_TexFlush(&c->stex);
         c->stex_ok = 1;
     }
@@ -1397,6 +1410,8 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             if (!paused) k = KEY_A;
         }
         if (g_ui && g_ui->tick && !lid_closed) g_ui->tick(k, shown_pts);
+        if (!lid_closed) k |= vp_inject_keys;   /* the touch controls' buttons act like keys */
+        vp_inject_keys = 0;
         if ((k & KEY_B) || vp_quit_req) break;
         if (k & KEY_A) {
             paused = !paused;
@@ -1415,6 +1430,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
             seek_tgt = shown_pts + skip_sum + ((k & KEY_RIGHT) ? 10 : -10);
             skip_sum = 0; skip_t = 0;
         }
+        if (vp_seek_req >= 0 && duration > 0) {   /* the touch controls' seek bar */
+            seek_tgt = vp_seek_req;
+            skip_sum = 0; skip_t = 0;
+        }
+        vp_seek_req = -1;
         if (skip_t && osGetTime() - skip_t >= 1000) {
             seek_tgt = shown_pts + skip_sum;
             skip_sum = 0; skip_t = 0;

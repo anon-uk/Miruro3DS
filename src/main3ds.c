@@ -1,11 +1,11 @@
 /*
- * ani3ds - ani-cli for the New 3DS.
+ * Miruro3DS - ani-cli for the New 3DS.
  * Same source and flow as ani-cli 5.2.0 (miruro -> provider servers -> HLS),
  * playback through the hardware H.264 decoder, soft subtitles on screen.
  *
  * Graphical interface: gui.c. This file: settings, history, playback glue and the classic
  * text interface (top screen: lists, bottom screen: help, status, log).
- * Files: sdmc:/3ds/ani3ds/{history.txt,covers.txt,config.txt,log.txt}
+ * Files: sdmc:/3ds/Miruro3DS/{history.txt,covers.txt,config.txt,log.txt}
  */
 #include <3ds.h>
 #include <stdio.h>
@@ -20,12 +20,15 @@
 #include "overlay.h"
 #include "vp.h"
 #include "app.h"
+#include "ft.h"
+#include "ctrl.h"
+#include "dl.h"
 
 /* libctru's default main stack is 32 KB; ffmpeg's stream probing decodes
  * H.264 on this thread and needs much more (crashed in ff_h264 at 0.1) */
 u32 __stacksize__ = 2 * 1024 * 1024;
 
-#define DIR "sdmc:/3ds/ani3ds"
+#define DIR "sdmc:/3ds/Miruro3DS"
 #define SOC_SIZE 0x200000
 #define ROWS 24                 /* list rows on the top screen */
 
@@ -48,6 +51,7 @@ int g_subsize = 100;     /* subtitle size in percent (D-pad up/down while playin
 int g_bot_off;                  /* bottom screen backlight off (SELECT) */
 int g_ui_text;                  /* classic text interface (config ui=text) */
 int g_pics = 1;                 /* cover pictures in the graphical interface */
+int g_dlq = 480;                /* height downloads are saved in (at most) */
 static const char *g_help = "";  /* help text of the current screen, to redraw it */
 
 static anime_t *g_res;          /* search results */
@@ -220,7 +224,7 @@ static void bottom_help(const char *lines)
     if (*lines) menu_settings();   /* empty help = playback / message screens */
     consoleSelect(&bot);
     consoleClear();
-    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
+    printf("\x1b[36;1mMiruro3DS " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
     printf("\x1b[2m---------------------------------------\x1b[0m\n");
     if (*lines) {   /* no second rule when there is no help text (playback screen) */
         printf("%s", lines);
@@ -304,8 +308,8 @@ void save_config(void)
 {
     FILE *f = fopen(DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
-            g_ui_text ? "text" : "gui", g_pics, vp_gain);
+    fprintf(f, "mode=%s\nsubs=%d\nmaxq=%d\nwide=%d\nsubsize=%d\nui=%s\npics=%d\nvol=%d\ndlq=%d\n", g_mode, g_subs_on, g_maxq, g_wide, g_subsize,
+            g_ui_text ? "text" : "gui", g_pics, vp_gain, g_dlq);
     fclose(f);
 }
 
@@ -324,6 +328,7 @@ static void load_config(void)
         if (!strncmp(l, "ui=text", 7)) g_ui_text = 1;
         if (!strncmp(l, "ui=gui", 6)) g_ui_text = 0;
         if (!strncmp(l, "pics=", 5)) g_pics = atoi(l + 5) != 0;
+        if (!strncmp(l, "dlq=", 4)) { int q = atoi(l + 4); g_dlq = q >= 720 ? 720 : q > 360 ? 480 : 360; }
         if (!strncmp(l, "vol=", 4)) { int v = atoi(l + 4); vp_gain = v < 25 ? 25 : v > 400 ? 400 : v; }
     }
     fclose(f);
@@ -502,8 +507,9 @@ static volatile int g_reopen;            /* screen width changed during playback
 /* newest player log line; written by any thread, shown by the main thread */
 static char g_lastlog[160];
 static volatile int g_lastlog_new;
+static volatile u64 g_lastlog_t;
 
-/* 804 MHz always; the New 3DS L2 cache unless sdmc:/3ds/ani3ds/nol2 exists (turning it off did
+/* 804 MHz always; the New 3DS L2 cache unless sdmc:/3ds/Miruro3DS/nol2 exists (turning it off did
  * not change the repeated pictures). Re-applied after HOME, where libctru resets it. */
 static int g_l2;
 static void cpu_config(void)
@@ -548,33 +554,70 @@ static int wait_wifi(int secs)
     return 0;
 }
 
+/* the touch controls on the bottom screen while a video plays (ctrl.c) */
+static ctrl_view_t g_cv;
+static char g_cv_title[200], g_cv_sub[200];
+static u16 g_cpx[CTRL_W * CTRL_H];
+static u64 g_cv_drawn;
+
+static void ctrl_present(void)
+{
+    if (g_bot_off || !ft_ok()) return;
+    g_cv.title = g_cv_title;
+    g_cv.sub = g_cv_sub;
+    g_cv.subs_on = g_subs_on;
+    g_cv.has_subs = g_subs.n > 0;
+    g_cv.subsize = g_subsize;
+    g_cv.vol = vp_gain;
+    g_cv.wide = g_wide;
+    ctrl_render(&g_cv, g_cpx);
+    u16 *fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);   /* 240x320, rotated */
+    for (int x = 0; x < CTRL_W; x++) {
+        u16 *col = fb + x * CTRL_H + CTRL_H - 1;
+        const u16 *src = g_cpx + x;
+        for (int y = 0; y < CTRL_H; y++, src += CTRL_W) *col-- = *src;
+    }
+    GSPGPU_FlushDataCache(fb, CTRL_W * CTRL_H * 2);
+    g_cv_drawn = osGetTime();
+}
+
+/* the controls for the next video: title and episode line, offline or not, next available */
+static void ctrl_setup(const char *show, const episode_t *e, int local, int has_next)
+{
+    memset(&g_cv, 0, sizeof g_cv);
+    snprintf(g_cv_title, sizeof g_cv_title, "%s", show);
+    if (e->title[0]) snprintf(g_cv_sub, sizeof g_cv_sub, "Episode %s \xc2\xb7 %s", e->num, e->title);
+    else snprintf(g_cv_sub, sizeof g_cv_sub, "Episode %s", e->num);
+    g_cv.local = local;
+    g_cv.has_next = has_next;
+    g_cv.seek_to = -1;
+    ctrl_reset();
+}
+
 static void vp_status_cb(const char *title, const vp_state *st)
 {
-    consoleSelect(&bot);
-    if (g_lastlog_new) {   /* newest player log line, above the status lines */
-        g_lastlog_new = 0;
-        printf("\x1b[5;1H\x1b[0J%s", g_lastlog);
-    }
-    int p = (int)st->pos, d = (int)st->dur;
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
-    consoleSelect(&setc);   /* status on the lower part, touch settings under it */
-    printf("\x1b[1;1H\x1b[2K\x1b[33mframes/s  drawn %2d  new %2d  decoded %2d%s\x1b[0m",
-           st->fps_drawn, st->fps_new, st->fps_dec, g_l2 ? "" : "  noL2");
-    printf("\x1b[2;1H\x1b[2K\x1b[36m%s %d:%02d", st->paused ? "PAUSED " : st->buffering ? "loading" : "playing", p / 60, p % 60);
-    if (d > 0) printf("/%d:%02d", d / 60, d % 60);
-    if (st->seek_to >= 0) {   /* L/R presses being added up */
-        int t = (int)st->seek_to;
-        printf(" \x1b[33;1m-> %d:%02d\x1b[0m\x1b[36m", t / 60, t % 60);
+    g_cv.pos = st->pos;
+    g_cv.dur = st->dur;
+    g_cv.buffered = st->buffered;
+    g_cv.seek_to = st->seek_to;
+    g_cv.paused = st->paused;
+    g_cv.buffering = st->buffering;
+    g_cv.height = st->height;
+    g_cv.kbps = st->net_kbps;
+    g_cv.fps = st->fps_drawn;
+    g_cv.note = st->buffering && g_lastlog[0] && osGetTime() - g_lastlog_t < 4000 ? g_lastlog : NULL;
+    if (!ft_ok()) {   /* no font: the classic status lines */
+        consoleSelect(&setc);
+        int p = (int)st->pos, d = (int)st->dur;
+        printf("\x1b[1;1H\x1b[2K\x1b[36m%s %d:%02d/%d:%02d %dp\x1b[0m", st->paused ? "PAUSED " : st->buffering ? "loading" : "playing",
+               p / 60, p % 60, d / 60, d % 60, st->height);
+        consoleSelect(&top);
+        gfxFlushBuffers();
+        return;
     }
-    printf(" %dp %.0fk buf %ds\x1b[0m", st->height, st->net_kbps, (int)st->buffered);
-    printf("\x1b[3;1H\x1b[2KA pause B stop </> 10s L/R 1min (sums)");
-    printf("\x1b[4;1H\x1b[2KX next  START go to min  SELECT screen");
-    draw_slots(play_slots, NSLOTS(play_slots));
-    consoleSelect(&setc);   /* volume under the touch settings, like the subtitle size */
-    printf("\x1b[11;1H\x1b[2K  %-14s%3d%%  \x1b[2mZL - / ZR +\x1b[0m", "Volume", vp_gain);
-    consoleSelect(&top);
-    gfxFlushBuffers();
+    ctrl_present();
 }
 
 /* may run on the player's network/decoder threads: file + buffer only, no console */
@@ -583,6 +626,7 @@ static void vp_log_cb(const char *l)
     if (g_logf) log_put(l);
     snprintf(g_lastlog, sizeof g_lastlog, "%.118s", l);
     g_lastlog_new = 1;
+    g_lastlog_t = osGetTime();
 }
 
 /* ZL / ZR: "Volume 150%" in place of the subtitles for a moment */
@@ -599,32 +643,63 @@ static void vp_overlay_cb(u16 *fb, double pts)
     overlay_draw(fb, sub_text(pts));
 }
 
+static void sub_size_step(int d)   /* subtitle size in 25 % steps */
+{
+    overlay_set_size(g_subsize + d * 25);
+    g_subsize = overlay_size();
+    save_config();
+}
+
+static void vol_step(int d)   /* volume in 25 % steps, up to 4x for quiet videos */
+{
+    int v = vp_gain + d * 25;
+    vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
+    save_config();
+    static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
+    static int vi;
+    vi ^= 1;
+    snprintf(vt[vi], sizeof vt[vi], "Volume %d%%", vp_gain);
+    g_vol_txt = vt[vi];
+    g_vol_until = osGetTime() + 1500;
+}
+
 static void vp_tick_cb(u32 k, double pts)
 {
-    if (k & KEY_Y) { g_subs_on = !g_subs_on; save_config(); }
-    if (k & (KEY_DUP | KEY_DDOWN)) {   /* subtitle size in 25 % steps */
-        overlay_set_size(g_subsize + (k & KEY_DUP ? 25 : -25));
-        g_subsize = overlay_size();
-        save_config();
+    int redraw = 0;
+    if (k & KEY_Y) { g_subs_on = !g_subs_on; save_config(); redraw = 1; }
+    if (k & (KEY_DUP | KEY_DDOWN)) { sub_size_step(k & KEY_DUP ? 1 : -1); redraw = 1; }
+    if (k & (KEY_ZL | KEY_ZR)) { vol_step(k & KEY_ZR ? 1 : -1); redraw = 1; }
+    if ((k & KEY_X) && g_cv.has_next) { g_next_req = 1; vp_quit_req = 1; }
+    if (k & KEY_SELECT) { apply_setting(S_SCREEN); redraw = 1; }
+
+    /* the touch controls */
+    u32 kh = hidKeysHeld(), ku = hidKeysUp();
+    if ((k & KEY_TOUCH) && g_bot_off) { apply_setting(S_SCREEN); k &= ~KEY_TOUCH; kh = 0; redraw = 1; }   /* a tap wakes the screen */
+    if (k & KEY_TOUCH || ((kh | ku) & KEY_TOUCH)) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        double to = -1;
+        int act = ft_ok() ? ctrl_touch(!!(k & KEY_TOUCH), !!(kh & KEY_TOUCH), !!(ku & KEY_TOUCH), tp.px, tp.py, g_dur, &to) : CT_NONE;
+        if (!ft_ok() && (k & KEY_TOUCH)) {   /* no font: the classic touch settings */
+            int id = touched_slot(play_slots, NSLOTS(play_slots));
+            if (id >= 0) apply_setting(id);
+            if (id == S_WIDE) { g_reopen = 1; vp_quit_req = 1; }
+        }
+        switch (act) {
+        case CT_PAUSE: vp_inject_keys |= KEY_A; break;
+        case CT_BACK: vp_inject_keys |= KEY_LEFT; break;
+        case CT_FWD: vp_inject_keys |= KEY_RIGHT; break;
+        case CT_STOP: vp_inject_keys |= KEY_B; break;
+        case CT_NEXT: if (g_cv.has_next) { g_next_req = 1; vp_quit_req = 1; } break;
+        case CT_SEEK: if (to >= 0) { vp_seek_req = to; g_cv.pos = to; } break;
+        case CT_SUBS: g_subs_on = !g_subs_on; save_config(); break;
+        case CT_SUB_MINUS: case CT_SUB_PLUS: sub_size_step(act == CT_SUB_PLUS ? 1 : -1); break;
+        case CT_VOL_MINUS: case CT_VOL_PLUS: vol_step(act == CT_VOL_PLUS ? 1 : -1); break;
+        case CT_WIDE: apply_setting(S_WIDE); g_reopen = 1; vp_quit_req = 1; break;
+        }
+        if (act != CT_NONE || ctrl_dragging() || (ku & KEY_TOUCH)) redraw = 1;
     }
-    if (k & (KEY_ZL | KEY_ZR)) {   /* volume in 25 % steps, up to 4x for quiet videos */
-        int v = vp_gain + (k & KEY_ZR ? 25 : -25);
-        vp_gain = v < 25 ? 25 : v > 400 ? 400 : v;
-        save_config();
-        static char vt[2][24];   /* a new pointer each time, so the overlay redraws it */
-        static int vi;
-        vi ^= 1;
-        snprintf(vt[vi], sizeof vt[vi], "Volume %d%%", vp_gain);
-        g_vol_txt = vt[vi];
-        g_vol_until = osGetTime() + 1500;
-    }
-    if (k & KEY_X) { g_next_req = 1; vp_quit_req = 1; }
-    if (k & KEY_SELECT) apply_setting(S_SCREEN);
-    if (k & KEY_TOUCH) {
-        int id = touched_slot(play_slots, NSLOTS(play_slots));
-        if (id >= 0) apply_setting(id);
-        if (id == S_WIDE) { g_reopen = 1; vp_quit_req = 1; }   /* reopened at the same spot */
-    }
+    if (redraw && osGetTime() - g_cv_drawn >= 40) ctrl_present();
 }
 
 static const u8 *vp_submask_cb(double pts, int *rows, int *changed)
@@ -665,9 +740,82 @@ static void video_screens(const episode_t *e)
     consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
     for (int i = 0; i < S_COUNT; i++) g_hit_row[i] = -9;
     consoleSelect(&bot);
-    printf("\x1b[36;1mani3ds " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
+    printf("\x1b[36;1mMiruro3DS " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
     printf("\x1b[2m---------------------------------------\x1b[0m\n");
     play_header(e);
+}
+
+/* one vp_play run with the screens, the touch controls and the player's settings set up */
+static int run_player(const char *url, const char *referer, const char *origin, const char *title,
+                      const episode_t *e, double resume, int local, char *perr, size_t cap)
+{
+    g_dur = 0;
+    g_pos = resume;
+    g_next_req = 0;
+    g_woke = 0;
+    g_asleep = 0;
+    g_reopen = 0;
+    vp_wide = g_wide;
+    vp_set_ui(&g_ui);
+    vp_max_h = g_maxq;
+    snprintf(vp_origin, sizeof vp_origin, "%s", origin ? origin : "");
+    vp_start_at = resume;
+    overlay_set_width(g_wide ? 800 : 400);   /* subtitles at the top screen's real width */
+    vp_sub_w = overlay_width();
+    if (g_gui) video_screens(e);
+    ctrl_setup(g_show.title, e, local, (int)(e - g_eps) + 1 < g_neps);
+    ctrl_present();
+    dl_pause(1);   /* the network and the memory are the player's */
+    g_playing = 1;
+    int r = vp_play(url, referer, title, perr, cap);
+    g_playing = 0;
+    dl_pause(0);
+    vp_start_at = 0;
+    if (g_gui) gui_resume();
+    else consoles_init();   /* the player owned the top screen, the controls the bottom one */
+    return r;
+}
+
+static char *read_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = n >= 0 && n < 8 * 1024 * 1024 ? malloc(n + 1) : NULL;
+    if (b && fread(b, 1, n, f) == (size_t)n) b[n] = 0;
+    else { free(b); b = NULL; }
+    fclose(f);
+    return b;
+}
+
+/* a downloaded episode, from the SD card (no Wi-Fi needed) */
+static int play_local(int li, episode_t *e, const char *title, char *msg, size_t msglen)
+{
+    char url[320], sp[320], perr[160];
+    if (dl_paths(li, url, sizeof url, sp, sizeof sp)) { snprintf(msg, msglen, "Episode %s: the download is incomplete", e->num); return -1; }
+    subs_free(&g_subs);
+    overlay_reset();
+    g_subs_url[0] = 0;
+    if (sp[0]) {
+        char *v = read_file(sp);
+        if (v) { logf_("subtitles: %d lines\n", subs_parse(&g_subs, v)); free(v); }
+    }
+    history_update(&g_show, e->num);
+    logf_("playing the download of episode %s\n", e->num);
+    double resume = 0;
+    for (;;) {
+        busy(resume > 0 ? "reopening the download" : "opening the download");
+        int r = run_player(url, "", "", title, e, resume, 1, perr, sizeof perr);
+        if (g_asleep) { g_woke = 0; g_asleep = 0; resume = g_sleep_pos > 3 ? g_sleep_pos - 2 : 0; continue; }
+        if (g_woke) { g_woke = 0; resume = g_pos > 3 ? g_pos - 2 : 0; continue; }
+        if (g_reopen) { resume = g_pos > 1 ? g_pos - 1 : 0; continue; }
+        if (r < 0 && g_dur > 0 && g_pos > g_dur - 15) r = 0;
+        if (r < 0) { snprintf(msg, msglen, "Playback failed: %s", perr); return -1; }
+        snprintf(msg, msglen, "Played episode %s (offline)", e->num);
+        return g_next_req ? 1 : 0;
+    }
 }
 
 /* resolve + play episode index ei; returns 0 played, 1 next requested/finished, <0 error */
@@ -676,6 +824,11 @@ int play_episode(int ei, char *msg, size_t msglen)
     episode_t *e = &g_eps[ei];
     char title[260], err[200];
     snprintf(title, sizeof title, "%s - Episode %s", g_show.title, e->num);
+    {   /* downloaded: play it from the SD card */
+        int li = dl_find(&g_show, e->num, g_mode);
+        dl_t d;
+        if (li >= 0 && dl_get(li, &d) && d.state == DL_DONE) return play_local(li, e, title, msg, msglen);
+    }
     if (!g_gui) {
         bottom_help("");
         play_header(e);
@@ -733,25 +886,8 @@ int play_episode(int ei, char *msg, size_t msglen)
             history_update(&g_show, e->num);
             busy(resume > 0 ? "reopening video" : "opening video");
 
-            g_dur = 0;
-            g_pos = resume;
-            g_next_req = 0;
-            g_woke = 0;
-            g_asleep = 0;
-            g_reopen = 0;
-            vp_wide = g_wide;
-            vp_set_ui(&g_ui);
-            vp_max_h = g_maxq;
-            snprintf(vp_origin, sizeof vp_origin, "%s", s->origin);
-            vp_start_at = resume;
             char perr[160];
-            if (g_gui) video_screens(e);
-            g_playing = 1;
-            int r = vp_play(s->url, s->referer, title, perr, sizeof perr);
-            g_playing = 0;
-            vp_start_at = 0;
-            if (g_gui) gui_resume();
-            else consoleInit(GFX_TOP, &top);  /* the player owned the top screen */
+            int r = run_player(s->url, s->referer, s->origin, title, e, resume, 0, perr, sizeof perr);
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
             if (g_reopen && !g_woke) {
                 resume = g_pos > 1 ? g_pos - 1 : 0;
@@ -1036,11 +1172,11 @@ static int home(void)
         if (g_switch_ui) { g_switch_ui = 0; g_ui_text = 0; save_config(); return 1; }
         load_history();
         if (sel >= g_nhist) sel = g_nhist ? g_nhist - 1 : 0;
-        if (g_nhist) draw_list("ani3ds - continue watching", g_nhist, sel, hist_row, NULL);
+        if (g_nhist) draw_list("Miruro3DS - continue watching", g_nhist, sel, hist_row, NULL);
         else {
             consoleSelect(&top);
             consoleClear();
-            printf("\x1b[1;1H\x1b[36;1mani3ds " VERSION "\x1b[0m  - ani-cli for the New 3DS\n\n");
+            printf("\x1b[1;1H\x1b[36;1mMiruro3DS " VERSION "\x1b[0m  - ani-cli for the New 3DS\n\n");
             printf("Nothing watched yet.\n\nPress \x1b[33mX\x1b[0m to search for an anime.\n");
             present();
         }
@@ -1068,6 +1204,24 @@ static int home(void)
     }
 }
 
+/* 0.3.x kept its files in sdmc:/3ds/ani3ds: take over the history and settings once */
+static void migrate_old_dir(void)
+{
+    static const char *const files[] = { "history.txt", "covers.txt", "config.txt" };
+    FILE *t = fopen(DIR "/history.txt", "r");
+    if (t) { fclose(t); return; }
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        char src[96], dst[96];
+        snprintf(src, sizeof src, "sdmc:/3ds/ani3ds/%s", files[i]);
+        snprintf(dst, sizeof dst, DIR "/%s", files[i]);
+        char *v = read_file(src);
+        if (!v) continue;
+        FILE *f = fopen(dst, "w");
+        if (f) { fputs(v, f); fclose(f); }
+        free(v);
+    }
+}
+
 int main(int argc, char **argv)
 {
     gfxInitDefault();
@@ -1076,8 +1230,9 @@ int main(int argc, char **argv)
     mkdir("sdmc:/3ds", 0777);
     mkdir(DIR, 0777);
     romfsInit();
+    migrate_old_dir();
     g_logf = fopen(DIR "/log.txt", "w");
-    {   /* sdmc:/3ds/ani3ds/debug present -> verbose player log with full links in log.txt */
+    {   /* sdmc:/3ds/Miruro3DS/debug present -> verbose player log with full links in log.txt */
         FILE *f = fopen(DIR "/debug", "r");
         if (f) { vp_debug = 1; fclose(f); }
     }
@@ -1087,7 +1242,7 @@ int main(int argc, char **argv)
     net_log = logf_;
 
     consoleSelect(&bot);
-    printf("ani3ds starting...\n");
+    printf("Miruro3DS starting...\n");
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     if (!n3ds) printf("\x1b[31mThis is not a New 3DS: video needs the\nNew 3DS hardware decoder.\x1b[0m\n");
@@ -1111,6 +1266,8 @@ int main(int argc, char **argv)
     if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
     printf("ready (%.1fs)\n", (osGetTime() - t0) / 1000.0);
     load_config();
+    if (ft_init("romfs:/NotoSans-SemiBold.ttf")) app_log("font: romfs:/NotoSans-SemiBold.ttf missing, classic subtitles");
+    dl_init();
 
     for (;;) {   /* the graphical or the classic interface, switchable in either */
         int sw;
@@ -1121,6 +1278,7 @@ int main(int argc, char **argv)
     if (g_gui == 0) consoles_init();
     logf_("exit: interface left\n");
     int busy_threads = gui_stop();
+    dl_exit();
 
     subs_free(&g_subs);
     free(g_res); free(g_eps); free(g_src);
