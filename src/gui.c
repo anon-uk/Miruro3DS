@@ -844,6 +844,19 @@ static void top_bar(const char *section)
     int ws = osGetWifiStrength();
     float wx = TOP_W - 18 - gx_text_w(clk, S_SMALL) - 14;
     for (int i = 0; i < 3; i++) gx_rect(wx + i * 5, 13 - i * 3, 3, 3 + i * 3, i < ws ? RGB(C_SUB) : RGBA(C_SUB, 60));
+    int chg = 0, bp = battery(&chg);   /* battery left of the Wi-Fi bars: icon and percent */
+    if (bp >= 0) {
+        char b[16];
+        snprintf(b, sizeof b, "%d%%", bp);
+        u32 c = chg ? RGB(0x5bd69a) : bp <= 15 ? RGB(C_RED) : RGB(C_SUB);
+        float tx = wx - 8 - gx_text_w(b, S_SMALL);
+        gx_text(tx, 3, S_SMALL, c, b);
+        float ix = tx - 22;
+        gx_frame_rr(ix, 6, 17, 9, 2, 1.2f, c);
+        gx_rect(ix + 17, 8.5f, 1.5f, 4, c);
+        float fw = 13.0f * (bp > 100 ? 100 : bp) / 100;
+        if (fw > 0) gx_rect(ix + 2, 8, fw, 5, c);
+    }
 }
 
 /* the focused entry, like the site's spotlight: cover, title, details, synopsis */

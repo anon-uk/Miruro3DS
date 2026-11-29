@@ -282,7 +282,22 @@ void ctrl_render(const ctrl_view_t *v, uint16_t *px)
         text(CTRL_W - 10 - bw / 2, 22, 11, v->local ? C_GREEN : C_SUB, badge, 1, 0);
     }
     text(12, 22, 15, C_TEXT, v->title, 0, CTRL_W - 30 - bw);
-    text(12, 39, 12, C_ACC, v->sub, 0, CTRL_W - 24);
+    int bx = CTRL_W - 10;   /* battery, right of the episode line: icon and percent */
+    if (v->batt >= 0) {
+        char bp[16];
+        snprintf(bp, sizeof bp, "%d%%", v->batt);
+        uint32_t bc = v->charging ? C_GREEN : v->batt <= 15 ? 0xf0627a : C_SUB;
+        int tw = ft_text_w(bp, 11);
+        text(bx, 40, 11, bc, bp, 2, 0);
+        bx -= tw + 4;
+        rrect(bx - 20, 31, 18, 10, 2, bc, 255);              /* body */
+        rrect(bx - 19, 32, 16, 8, 1.5f, C_PANEL, 255);
+        rrect(bx - 2, 34, 2, 4, 1, bc, 255);                 /* tip */
+        float fw = 14.0f * (v->batt > 100 ? 100 : v->batt) / 100;
+        if (fw > 0) rrect(bx - 18, 33, fw < 1.5f ? 1.5f : fw, 6, 1, bc, 255);
+        bx -= 26;
+    }
+    text(12, 39, 12, C_ACC, v->sub, 0, bx - 12);
 
     /* seek bar */
     int hours = v->dur >= 3600;

@@ -23,7 +23,7 @@ int main(int argc, char **argv)
 {
     if (ft_init(argc > 1 ? argv[1] : "3ds/fonts/NotoSans-SemiBold.ttf")) { fprintf(stderr, "no font\n"); return 1; }
     ctrl_view_t v = { "Frieren: Beyond Journey's End", "Episode 12 \xc2\xb7 A Real Hero", 734, 1440, 95, -1,
-                      0, 0, 720, 24, 1450, 1, 1, 100, 150, 1, 1, 0, NULL };
+                      0, 0, 720, 24, 1450, 1, 1, 100, 150, 1, 1, 0, NULL, 85, 0 };
     ctrl_render(&v, px);
     save(argc > 2 ? argv[2] : "build/ctrl.ppm");
     double t;

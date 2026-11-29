@@ -23,7 +23,7 @@ Since 0.3 it has a graphical interface that works like visiting a website: the s
 - **Settings → Updates:** the newest release on GitHub is looked for at start (Auto / Off); "Install" downloads its CIA and installs it like FBI does; restart the app afterwards
 
 ## Player controls
-The bottom screen shows touch controls while a video plays: title and episode, a seek bar (tap or drag; the target time shows while dragging), stop, back / forward 10 s, play / pause, next episode, and quick settings for subtitles, subtitle size, volume and the top screen width. The buttons work as before. With the bottom screen turned off (SELECT), a tap turns it back on.
+The bottom screen shows touch controls while a video plays: title and episode, battery, a seek bar (tap or drag; the target time shows while dragging), stop, back / forward 10 s, play / pause, next episode, and quick settings for subtitles, subtitle size, volume and the top screen width. The buttons work as before. With the bottom screen turned off (SELECT), a tap turns it back on.
 
 ## Graphical interface
 - **Home** like the site's: Continue watching (your history), Spotlight, New episodes (sub and dub), Airing now, Upcoming, as rows of covers

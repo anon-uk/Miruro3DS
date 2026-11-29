@@ -573,6 +573,27 @@ static void subs_start(const source_t *s)
     if (!g_subs_th) { subs_worker(NULL); subs_take(); }
 }
 
+/* ------------------------------------------------------------ battery */
+static int g_mcu_ok;
+
+/* percent from the MCU (mcu::HWC); without it the 0-5 level of ptm:u. Read every 10 s at most */
+int battery(int *charging)
+{
+    static int pct = -1, chg;
+    static u64 last;
+    u64 now = osGetTime();
+    if (pct < 0 || now - last >= 10000) {
+        last = now;
+        u8 v = 0;
+        if (g_mcu_ok && R_SUCCEEDED(MCUHWC_GetBatteryLevel(&v))) pct = v > 100 ? 100 : v;
+        else if (R_SUCCEEDED(PTMU_GetBatteryLevel(&v))) pct = v * 20;
+        u8 c = 0;
+        if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&c))) chg = c != 0;
+    }
+    if (charging) *charging = chg;
+    return pct;
+}
+
 /* ------------------------------------------------------------ playback positions */
 /* positions.txt: "<history key>|<episode>|<seconds>" per line, newest first, at most POS_MAX.
  * An episode watched to the end (or nearly) is removed, so it starts from the beginning again. */
@@ -721,6 +742,7 @@ static void ctrl_present(void)
     g_cv.subsize = g_subsize;
     g_cv.vol = vp_gain;
     g_cv.wide = g_wide;
+    g_cv.batt = battery(&g_cv.charging);
     ctrl_render(&g_cv, g_cpx);
     u16 *fb = (u16 *)gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, NULL, NULL);   /* 240x320, rotated */
     for (int x = 0; x < CTRL_W; x++) {
@@ -1426,6 +1448,7 @@ int main(int argc, char **argv)
     }
     acInit();                    /* Wi-Fi status, to wait for the access point after sleep */
     ptmuInit();                  /* lid state: the player pauses while it is closed */
+    g_mcu_ok = R_SUCCEEDED(mcuHwcInit());   /* battery percentage */
     aptSetSleepAllowed(true);    /* closing the lid sleeps; playback continues when it opens */
     u64 t0 = osGetTime();
     if (net_init("romfs:/ca-bundle")) printf("\x1b[31mnetwork init failed\x1b[0m\n");
@@ -1456,6 +1479,7 @@ int main(int argc, char **argv)
     logf_("exit: ac\n");
     acExit();
     ptmuExit();
+    if (g_mcu_ok) mcuHwcExit();
     sslcExit();
     if (g_bot_off) bottom_light(1);
     logf_("exit: soc, gfx\n");

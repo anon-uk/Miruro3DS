@@ -8,6 +8,7 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 - **Continue where you stopped:** an unfinished episode opens at the spot you left it, also after closing the app; the play button shows "Resume … at m:ss"
 - **In-app updates:** new releases are found at start; **Settings → Updates** installs them (then restart the app). Auto-check can be turned off
 - **Streams open faster:** servers are checked at the same time, the playlist is not fetched twice, and subtitles load while the video opens
+- **Battery** icon and percentage in the player and next to the Wi-Fi indicator on the top screen
 - **Downloads:** speed shown in the Downloads tab; connections are kept open between parts, larger SD card writes, Normal power mode also uses part of the system core; HTTPS prefers ChaCha20 (cheaper than AES on the 3DS CPU)
 
 ### New in 0.4.1

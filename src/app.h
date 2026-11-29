@@ -43,6 +43,8 @@ extern int g_neps;
 int play_episode(int ei, char *msg, size_t msglen);
 
 void app_log(const char *fmt, ...);
+/* battery charge in percent (-1 unknown); *charging set when plugged in (may be NULL) */
+int battery(int *charging);
 
 /* gui.c */
 extern int g_gui;                   /* the graphical interface owns the screens */

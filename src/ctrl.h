@@ -22,6 +22,7 @@ typedef struct {
     double kbps;
     int subs_on, has_subs, subsize, vol, wide, has_next, local;
     const char *note;            /* a short status / log line, or NULL */
+    int batt, charging;          /* battery percent (-1 unknown), plugged in */
 } ctrl_view_t;
 
 void ctrl_reset(void);
