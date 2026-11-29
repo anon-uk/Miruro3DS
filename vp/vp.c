@@ -1152,6 +1152,7 @@ static void do_seek(vp_ctx *c, double target)
     if (!mem) {
         vp_net_abort = 1;                 /* unblock a reader waiting on the network */
         for (int i = 0; i < 300 && !(c->reader_parked && c->decoder_parked && c->audio_parked); i++) svcSleepThread(10000000);
+        vp_net_cancel_prefetch();
         vp_net_abort = 0;
         pq_clear(c, &c->vq); pq_clear(c, &c->aq);
         pq_clear(c, &c->pv); pq_clear(c, &c->pa);
@@ -1218,6 +1219,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     c->audio_from = -1e9;
     c->scr_w = vp_wide ? 2 * TOP_W : TOP_W;
     vp_net_abort = 0;
+    vp_net_reset();
     vp_quit_req = 0;
     snprintf(vp_referer, sizeof vp_referer, "%s", referer ? referer : "");
     memset(&vp_net_stats, 0, sizeof vp_net_stats);
@@ -1376,7 +1378,7 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
 
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    treader = threadCreate(reader_thread, c, 96 * 1024, prio + 1, -2, false);
+    treader = threadCreate(reader_thread, c, 96 * 1024, prio + 2, -2, false);
     tdec = threadCreate(decoder_thread, c, 96 * 1024, prio - 1, n3ds ? 2 : 1, false);
     if (tdec) vp_log("decoder thread on core %d", n3ds ? 2 : 1);
     if (!tdec) { tdec = threadCreate(decoder_thread, c, 96 * 1024, prio - 1, -2, false); vp_log("decoder thread on the app core (core 2 refused)"); }
@@ -1627,6 +1629,7 @@ out:
     vp_net_abort = 1;
     if (c->ndsp_ok) { ndspChnWaveBufClear(AUD_CH); ndspChnReset(AUD_CH); ndspExit(); }
     if (c->fmt) avformat_close_input(&c->fmt);
+    vp_net_reset();
     vp_net_abort = 0;
     pq_clear(c, &c->vq); pq_clear(c, &c->aq);
     pq_clear(c, &c->pv); pq_clear(c, &c->pa);

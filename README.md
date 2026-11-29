@@ -13,7 +13,7 @@ Since 0.3 it has a graphical interface that works like visiting a website: the s
 - Downloads run in the background while you browse; they pause while a video plays and continue afterwards, also after restarting the app (finished parts are kept). Without Wi-Fi the queue waits
 - The quality is set in **Settings → Download quality** (360p, 480p or 720p; the tallest stream up to it is saved), separate from the streaming quality
 - **Settings → Segments at once** (1-9, default 4): how many parts of an episode download at the same time; more is usually faster on a good connection
-- **Settings → Download power:** *Normal* spreads downloads over the New 3DS's extra core, the app core and (with 3 or more at once) part of the system core for speed; *Eco* keeps them on one core to save battery. Both settings apply from the next episode in the queue. The Downloads tab shows the speed
+- **Settings → Download power:** *Normal* spreads downloads over the New 3DS's extra core and the app core (leaving the system core free for Wi-Fi and SD card I/O); *Eco* keeps them on one core to save battery. Both settings apply from the next episode in the queue. The Downloads tab shows the speed
 - The **Downloads** tab lists them with progress and size: A plays (no Wi-Fi needed), Y deletes or cancels; failed ones are retried with A. Downloaded episodes also play from the card when chosen on the anime's page (green dot in the episode grid)
 - Subtitles are saved with the episode; HLS streams are saved segment by segment (also with a separate audio track or encrypted segments) with playlists pointing at the local files
 - Space depends on the stream's bit rate: expect a few hundred MB per 24-minute episode at 480p and more at 720p

@@ -349,7 +349,11 @@ static int fetch(const char *url, const source_t *s, const char *path, long long
         if (g_abort) return -2;
         long long b0 = *bytes;
         int r = net_save(url, s->referer, s->origin, part, &g_abort, bytes, err, errlen, h);
-        if (r == 0) { remove(path); return rename(part, path) ? -1 : 0; }
+        if (r == 0) {
+            if (rename(part, path) == 0) return 0;
+            remove(path);
+            return rename(part, path) ? -1 : 0;
+        }
         *bytes = b0;
         if (r == -2 || g_abort) return -2;
         for (int w = 0; w < 10 * (tr + 1) && !g_abort; w++) nap(200);   /* Wi-Fi hiccup: wait a little */
@@ -463,8 +467,8 @@ static void pool_watch(void)
 }
 
 /* n fetchers until the list is done, stopped or failed. Normal mode: spread over the New 3DS's
- * extra core (2), the app core (0) and, when the system lets the app have some of its time,
- * the system core (1); eco mode: all on the app core (one core busy, less power) */
+ * extra core (2) and the app core (0), leaving the system core (1) free for soc:U Wi-Fi and
+ * fs:USER SD card I/O; eco mode: all on the app core (one core busy, less power) */
 static void pool_run(int n, int eco)
 {
 #ifdef __3DS__
@@ -474,16 +478,11 @@ static void pool_run(int n, int eco)
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
-    /* the system core runs the network services too: lend the app only a quarter of it */
-    u32 old_limit = 0;
-    int core1 = !eco && n >= 3 && R_SUCCEEDED(APT_GetAppCpuTimeLimit(&old_limit)) && R_SUCCEEDED(APT_SetAppCpuTimeLimit(25));
     prio += 1;   /* below the download manager, the interface and page loads */
-    static const int spread[3] = { 2, -2, 1 };
+    static const int spread[2] = { 2, -2 };
     g_pool.running = n;
     for (int i = 0; i < n; i++) {
-        int core = eco ? -2 : spread[i % 3];
-        if (core == 2 && !n3ds) core = -2;
-        if (core == 1 && !core1) core = n3ds ? 2 : -2;
+        int core = (eco || !n3ds) ? -2 : spread[i & 1];
         th[nt] = threadCreate(fetcher, (void *)(intptr_t)i, 96 * 1024, prio, core, false);
         if (!th[nt] && core != -2) th[nt] = threadCreate(fetcher, (void *)(intptr_t)i, 96 * 1024, prio, -2, false);
         if (th[nt]) nt++;
@@ -494,7 +493,6 @@ static void pool_run(int n, int eco)
     if (!nt) { g_pool.running = 1; fetcher(NULL); }   /* no thread could be made: here */
     else pool_watch();
     for (int i = 0; i < nt; i++) { threadJoin(th[i], U64_MAX); threadFree(th[i]); }
-    if (core1) APT_SetAppCpuTimeLimit(old_limit ? old_limit : 5);   /* the system core back to the system */
 #else
     pthread_t th[9];
     int nt = 0;
@@ -554,8 +552,9 @@ static int run(dl_t *d)
     }
 
     /* HLS: master -> the variant (+ audio) -> rewritten local playlists */
-    long st = 0;
-    char *master = net_get2(s->url, s->referer, s->origin, &st, NULL, err, sizeof err);
+    long st = 200;
+    char *master = ani_master_text(s->url);
+    if (!master) master = net_get2(s->url, s->referer, s->origin, &st, NULL, err, sizeof err);
     if (!master || st != 200) { snprintf(d->err, sizeof d->err, "playlist: %s", master ? "HTTP error" : err); free(master); free(src); return g_abort ? -2 : -1; }
     char vrel[2048], arel[2048];
     int height = s->height > 0 ? s->height : 0;

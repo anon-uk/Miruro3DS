@@ -17,6 +17,7 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
     return 1;
 }
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen) { return 0; }
+char *ani_master_text(const char *url) { (void)url; return NULL; }
 
 int main(int argc, char **argv)
 {
