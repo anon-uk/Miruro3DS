@@ -503,6 +503,76 @@ static u32 wait_keys(void)
     return KEY_START;
 }
 
+/* ------------------------------------------------------------ subtitles in the background */
+/* Loaded while the video opens (one HTTPS request less before the picture); the main thread
+ * swaps them in (subs_take) from the player's callbacks, where sub_text reads g_subs. */
+typedef struct { char url[1024]; char ref[8][256]; char org[8][128]; int nref; } subjob_t;
+static subjob_t g_sj;
+static subs_t g_subs_new;
+static volatile int g_subs_ready;
+static Thread g_subs_th;
+
+static void subs_worker(void *arg)
+{
+    long st = 0;
+    char err[200] = "";
+    char *v = NULL;
+    for (int i = 0; i < g_sj.nref && !(v && st == 200); i++) {
+        free(v);
+        v = net_get2(g_sj.url, g_sj.ref[i], g_sj.org[i], &st, NULL, err, sizeof err);
+    }
+    memset(&g_subs_new, 0, sizeof g_subs_new);
+    if (v && st == 200) app_log("subtitles: %d lines", subs_parse(&g_subs_new, v));
+    else app_log("subtitles failed (%ld %s)", st, v ? "" : err);
+    free(v);
+    g_subs_ready = 1;
+}
+
+static void subs_join(void)
+{
+    if (g_subs_th) { threadJoin(g_subs_th, U64_MAX); threadFree(g_subs_th); g_subs_th = NULL; }
+}
+
+/* a new episode: subtitles still loading for the last one are thrown away */
+static void subs_cancel(void)
+{
+    subs_join();
+    if (g_subs_ready) { subs_free(&g_subs_new); g_subs_ready = 0; }
+}
+
+/* main thread: the loaded subtitles become the current ones */
+static void subs_take(void)
+{
+    if (!g_subs_ready) return;
+    g_subs_ready = 0;
+    subs_cancel();
+    subs_free(&g_subs);
+    g_subs = g_subs_new;
+    memset(&g_subs_new, 0, sizeof g_subs_new);
+    overlay_reset();
+}
+
+/* start loading s's subtitles; the referers to try: s's, then other servers' of the provider
+ * (the subtitle host may only accept another server's, e.g. bee: megaplay works, vidtube 403) */
+static void subs_start(const source_t *s)
+{
+    subs_join();
+    subs_take();
+    memset(&g_sj, 0, sizeof g_sj);
+    snprintf(g_sj.url, sizeof g_sj.url, "%s", s->subs);
+    for (int i = -1; i < g_nsrc && g_sj.nref < 8; i++) {
+        const source_t *h = i < 0 ? s : &g_src[i];
+        if (i >= 0 && (strcmp(h->provider, s->provider) || strcmp(h->subs, s->subs) || !strcmp(h->referer, s->referer))) continue;
+        snprintf(g_sj.ref[g_sj.nref], sizeof g_sj.ref[0], "%s", h->referer);
+        snprintf(g_sj.org[g_sj.nref], sizeof g_sj.org[0], "%s", h->origin);
+        g_sj.nref++;
+    }
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_subs_th = threadCreate(subs_worker, NULL, 96 * 1024, prio + 1, -2, false);
+    if (!g_subs_th) { subs_worker(NULL); subs_take(); }
+}
+
 /* ------------------------------------------------------------ playback positions */
 /* positions.txt: "<history key>|<episode>|<seconds>" per line, newest first, at most POS_MAX.
  * An episode watched to the end (or nearly) is removed, so it starts from the beginning again. */
@@ -679,6 +749,7 @@ static const episode_t *g_play_ep;   /* the episode playing (for the saved posit
 
 static void vp_status_cb(const char *title, const vp_state *st)
 {
+    subs_take();
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
     static u64 last_save;
@@ -889,6 +960,7 @@ static int play_local(int li, episode_t *e, const char *title, char *msg, size_t
 {
     char url[320], sp[320], perr[160];
     if (dl_paths(li, url, sizeof url, sp, sizeof sp)) { snprintf(msg, msglen, "Episode %s: the download is incomplete", e->num); return -1; }
+    subs_cancel();
     subs_free(&g_subs);
     overlay_reset();
     g_subs_url[0] = 0;
@@ -933,6 +1005,7 @@ int play_episode(int ei, char *msg, size_t msglen)
     }
 
     g_subs_url[0] = 0;
+    subs_cancel();
     subs_free(&g_subs);
     overlay_reset();
     /* > 0: continue there (left unfinished last time, after sleep, or on the next server after a failure) */
@@ -961,31 +1034,25 @@ int play_episode(int ei, char *msg, size_t msglen)
             logf_("server %s/%s %dp (%s)\n", s->provider, s->server, s->height,
                   !strcmp(s->track, "ssub") ? (s->subs[0] ? "soft subs" : "no subs") : !strcmp(s->track, "sub") ? "hard subs" : "dub");
             if (strcmp(g_subs_url, s->subs)) {   /* subtitles belong to the provider */
+                subs_join();
+                subs_take();
                 subs_free(&g_subs);
                 overlay_reset();
                 snprintf(g_subs_url, sizeof g_subs_url, "%s", s->subs);
-                if (s->subs[0]) {
-                    busy("loading subtitles");
-                    long st = 0;
-                    char *v = NULL;
-                    /* the subtitle host may only accept the Referer of another server of the same
-                     * provider (bee: megaplay works, vidtube gets 403) */
-                    for (int i = -1; i < g_nsrc && !(v && st == 200); i++) {
-                        const source_t *h = i < 0 ? s : &g_src[i];
-                        if (i >= 0 && (strcmp(h->provider, s->provider) || strcmp(h->subs, s->subs) || !strcmp(h->referer, s->referer))) continue;
-                        free(v);
-                        v = net_get2(s->subs, h->referer, h->origin, &st, NULL, err, sizeof err);
-                    }
-                    if (v && st == 200) logf_("subtitles: %d lines\n", subs_parse(&g_subs, v));
-                    else logf_("subtitles failed (%ld %s)\n", st, v ? "" : err);
-                    free(v);
-                }
+                if (s->subs[0]) subs_start(s);   /* while the video opens */
             }
             history_update(&g_show, e->num);
             busy(resume > 0 ? "reopening video" : "opening video");
 
             char perr[160];
+            char *mt = ani_master_text(s->url);   /* fetched by ani_pick: not again */
+            vp_master_url = s->url;
+            vp_master_text = mt;
             int r = run_player(s->url, s->referer, s->origin, title, e, resume, 0, perr, sizeof perr);
+            vp_master_url = vp_master_text = NULL;
+            free(mt);
+            subs_join();   /* finished by now; for a reopen */
+            subs_take();
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
             if (g_reopen && !g_woke) {
                 resume = g_pos > 1 ? g_pos - 1 : 0;
@@ -1381,6 +1448,7 @@ int main(int argc, char **argv)
     dl_exit();
     upd_exit();
 
+    subs_cancel();
     subs_free(&g_subs);
     free(g_res); free(g_eps); free(g_src);
     logf_("exit: net\n");

@@ -4,6 +4,12 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.2
+- **Continue where you stopped:** an unfinished episode opens at the spot you left it, also after closing the app; the play button shows "Resume … at m:ss"
+- **In-app updates:** new releases are found at start; **Settings → Updates** installs them (then restart the app). Auto-check can be turned off
+- **Streams open faster:** servers are checked at the same time, the playlist is not fetched twice, and subtitles load while the video opens
+- **Downloads:** speed shown in the Downloads tab; connections are kept open between parts, larger SD card writes, Normal power mode also uses part of the system core; HTTPS prefers ChaCha20 (cheaper than AES on the 3DS CPU)
+
 ### New in 0.4.1
 - **Faster downloads:** parts of an episode download in parallel. **Settings → Segments at once** (1–9, default 4)
 - **Settings → Download power:** *Normal* uses two CPU cores for speed, *Eco* one core to save battery

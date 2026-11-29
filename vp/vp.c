@@ -49,6 +49,7 @@ void vp_set_ui(const vp_ui *ui) { g_ui = ui; }
 volatile int vp_quit_req;
 int vp_max_h = 480;   /* hls: largest variant height to prefer (smallest variant if none fits) */
 int vp_sub_w = 400;
+const char *vp_master_url, *vp_master_text;
 volatile u32 vp_inject_keys;
 volatile double vp_seek_req = -1;
 double vp_start_at;
@@ -264,10 +265,17 @@ static int attr_str(const char *line, const char *key, char *out, size_t cap)
  * 720p; MVD can not do 1080p) and build a small master that only
  * contains it (and its audio rendition), so ffmpeg does not probe every
  * quality level. Returns a URL to open (data: or http) or NULL = use as is. */
+/* the master playlist the app already has (vp_master_*), else from the network */
+static char *master_text(const char *url, long *st)
+{
+    if (vp_master_text && vp_master_url && !strcmp(url, vp_master_url)) { *st = 200; return strdup(vp_master_text); }
+    return vp_fetch_text(url, st);
+}
+
 static char *hls_choose(const char *url)
 {
     long st;
-    char *txt = vp_fetch_text(url, &st);
+    char *txt = master_text(url, &st);
     if (!txt) return NULL;
     if (!strstr(txt, "#EXT-X-STREAM-INF")) { free(txt); return NULL; }
     char best_uri[2048] = "", best_audio[128] = "";
@@ -311,7 +319,7 @@ static char *hls_choose(const char *url)
     if (!best_audio[0]) return vuri;
 
     /* the variant has a separate audio rendition: find its URI */
-    txt = vp_fetch_text(url, &st);
+    txt = master_text(url, &st);
     char aurl[2048] = "";
     if (txt) {
         save = NULL;

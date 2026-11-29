@@ -74,4 +74,6 @@ int ani_sources(const char *id, const char *ep, const char *mode /* "sub" | "dub
  * that has anything fitting, the first one with a variant of exactly maxq, else the tallest
  * that fits (<= maxq, H.264). Sources with height -3 (failed to play) are skipped. */
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen);
+/* a copy of the master playlist ani_pick fetched for url (malloc'd), or NULL */
+char *ani_master_text(const char *url);
 #endif

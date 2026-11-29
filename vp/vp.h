@@ -37,6 +37,7 @@ typedef struct {
 } vp_ui;
 extern volatile int vp_quit_req;
 extern int vp_max_h;                        /* hls: prefer the largest variant up to this height (default 480) */
+extern const char *vp_master_url, *vp_master_text;   /* that master playlist, already fetched (may be NULL) */
 extern int vp_sub_w;                        /* width of the sub_mask masks: 400, or 800 (wide top screen) */
 extern volatile u32 vp_inject_keys;         /* set from tick: keys to act on as if pressed (touch controls) */
 extern volatile double vp_seek_req;         /* set from tick: jump to this position (seconds; < 0 none) */
