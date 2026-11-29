@@ -4,6 +4,12 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.1
+- **Faster downloads:** parts of an episode download in parallel. **Settings → Segments at once** (1–9, default 4)
+- **Settings → Download power:** *Normal* uses two CPU cores for speed, *Eco* one core to save battery
+- The Downloads tab no longer redraws constantly (that slowed downloads down)
+- The settings list scrolls
+
 ### New in 0.4.0
 - **Subtitles in a proper font:** Noto Sans SemiBold with a soft outline, full UTF-8 (accents, dashes, quotes), sharp in 800 px mode; size 75–200 %
 - **Touch player controls** on the bottom screen: seek bar (tap or drag), stop, −10 s / +10 s, play / pause, next episode, subtitles, text size, volume, top screen width

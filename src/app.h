@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.4.0"
+#define VERSION "0.4.1"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
