@@ -1,0 +1,13 @@
+Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [ani3ds](https://github.com/affemitwaffe091/ani3ds) 0.3.0.
+
+**Install:** put `Miruro3DS.cia` on the SD card and install it with FBI (a `.3dsx` cannot use the hardware video decoder). It installs next to ani3ds; your ani3ds history and settings are copied over on the first start.
+
+### New in 0.4.0
+- **Subtitles in a proper font:** Noto Sans SemiBold with a soft outline, full UTF-8 (accents, dashes, quotes), sharp in 800 px mode; size 75–200 %
+- **Touch player controls** on the bottom screen: seek bar (tap or drag), stop, −10 s / +10 s, play / pause, next episode, subtitles, text size, volume, top screen width
+- **Downloads for offline viewing:** on an anime's page press X: A this episode, Y every episode to the end of the series. Downloads tab: A play (no Wi-Fi needed), Y delete, A retries failed ones. Downloads pause during playback, resume after restarts and wait for Wi-Fi
+- **Settings → Download quality:** 360p / 480p / 720p, separate from the streaming quality
+- Rebranded as Miruro3DS (own title ID, files in `sdmc:/3ds/Miruro3DS/`)
+
+### Note
+This release is compile-tested; it has not yet been tried on hardware. Please report problems with `sdmc:/3ds/Miruro3DS/log.txt` attached (stream links in it are shortened).
