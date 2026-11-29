@@ -4,6 +4,12 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.4
+- **Faster HTTPS connections:** puts `X25519` and `P-256` first in mbedTLS's elliptic curve list instead of the slow default `secp521r1`, cutting TLS handshake time on the 3DS CPU, and keeps DNS lookups cached for 30 minutes
+- **Much faster server selection:** lowers mirror probe timeouts (5 s connect / 10 s total) so dead or stalled servers fail over quickly, and remembers the last working provider/server to try first on future episodes
+- **Prefetching before you press Play:** caches Episode 1's streams directly from the anime page, prefetches the highlighted episode's server list and HLS master playlist in the background while browsing an anime, and prefetches the next episode near the end of playback
+- **Faster video start:** overlaps variant and audio HLS playlist fetches, automatically prefetches segment 0 on the warm connection as soon as the playlist arrives, and skips FFmpeg's slow software FPS frame-probing pass (`fps_probe_size = 0`) with tighter HLS probe limits
+
 ### New in 0.4.3
 - **Much faster downloads and streams:** raises the 3DS TCP receive buffer from 8 KiB to 48 KiB (and curl buffers to 128 KiB), eliminates the 1-second `poll()` connect stall on new connections and redirects, and uses a thread-safe per-host keep-alive connection pool
 - **Smoother HLS streaming:** prefetches the next video and audio segments in the background while the current segment plays, uses right-sized per-stream ring buffers, and prioritizes network threads above demuxing

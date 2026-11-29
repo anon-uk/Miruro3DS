@@ -139,7 +139,7 @@ static void modal(int kind, int arg, const char *text)
 }
 
 /* ------------------------------------------------------------ page loads on worker threads */
-enum { J_HOME, J_SEARCH, J_SHOW, J_COVERS, J_INFO };
+enum { J_HOME, J_SEARCH, J_SHOW, J_COVERS, J_INFO, J_PREFETCH };
 typedef struct {
     int type;
     volatile int done;
@@ -148,6 +148,8 @@ typedef struct {
     char q[256];
     char cur[512], next[512];   /* J_SEARCH: this page's cursor ("" first page), the following one */
     anime_t a;              /* J_SHOW: the entry in, with details out */
+    char ep[16], mode[8];   /* J_PREFETCH */
+    int maxq;
     episode_t *eps;
     int neps;
     anime_t *res;
@@ -159,7 +161,7 @@ typedef struct {
 } job_t;
 #define NJOBS 6
 static job_t *g_jobs[NJOBS];
-static job_t *g_jhome, *g_jsearch, *g_jshow, *g_jcovers, *g_jinfo;   /* the ones whose result is still wanted */
+static job_t *g_jhome, *g_jsearch, *g_jshow, *g_jcovers, *g_jinfo, *g_jpref;   /* the ones whose result is still wanted */
 
 static void job_main(void *arg)
 {
@@ -203,6 +205,10 @@ static void job_main(void *arg)
                 if (!strcmp(r[k].al, j->cv[i].al)) { snprintf(j->cv[i].cover, sizeof j->cv[i].cover, "%s", r[k].cover); break; }
             if (n > 0) free(r);
         }
+        j->rc = 0;
+        break;
+    case J_PREFETCH:
+        ani_prefetch(j->a.id, j->ep, j->mode, j->maxq);
         j->rc = 0;
         break;
     }
@@ -691,6 +697,15 @@ static void play_selected(void)
     if (g_show_st != 2 || g_esel >= g_neps) return;
     char msg[256] = "";
     int ei = g_esel, r;
+    if (g_jpref && !strcmp(g_jpref->a.id, g_show.id) &&
+        !strcmp(g_jpref->ep, g_eps[ei].num) && !strcmp(g_jpref->mode, g_mode)) {
+        job_t *j = g_jpref;
+        gui_busy("Finding stream...");
+        if (j->th) { threadJoin(j->th, U64_MAX); threadFree(j->th); }
+        for (int i = 0; i < NJOBS; i++) if (g_jobs[i] == j) g_jobs[i] = NULL;
+        g_jpref = NULL;
+        job_free(j);
+    }
     for (;;) {
         r = play_episode(ei, msg, sizeof msg);
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X while playing: straight on */
@@ -1637,6 +1652,7 @@ static int job_poll(void)
             build_shelves();
             changed = 1;
         }
+        else if (j == g_jpref) g_jpref = NULL;
         job_free(j);
     }
     return changed;
@@ -1954,6 +1970,42 @@ static void info_tick(void)
     g_dirty = 1;
 }
 
+/* prefetch the focused episode's server list & master playlist after 500 ms idle on the anime page */
+static void prefetch_tick(void)
+{
+    static char pid[96], pep[16], pmode[8];
+    static int pmaxq, pdone;
+    static u64 pt;
+    if (!g_in_show || g_show_st != 2 || g_modal || g_esel < 0 || g_esel >= g_neps || !g_show.id[0]) {
+        pid[0] = 0;
+        return;
+    }
+    const char *ep = g_eps[g_esel].num;
+    if (strcmp(pid, g_show.id) || strcmp(pep, ep) || strcmp(pmode, g_mode) || pmaxq != g_maxq) {
+        snprintf(pid, sizeof pid, "%s", g_show.id);
+        snprintf(pep, sizeof pep, "%s", ep);
+        snprintf(pmode, sizeof pmode, "%s", g_mode);
+        pmaxq = g_maxq;
+        pdone = 0;
+        pt = now_ms();
+        return;
+    }
+    if (pdone || g_jpref || now_ms() - pt < 500) return;
+    if (dl_active()) return;
+    int li = dl_find(&g_show, ep, g_mode);
+    dl_t dd;
+    if (li >= 0 && dl_get(li, &dd) && dd.state == DL_DONE) { pdone = 1; return; }
+    job_t *j = job_new(J_PREFETCH);
+    if (!j) return;
+    snprintf(j->a.id, sizeof j->a.id, "%s", g_show.id);
+    snprintf(j->ep, sizeof j->ep, "%s", ep);
+    snprintf(j->mode, sizeof j->mode, "%s", g_mode);
+    j->maxq = g_maxq;
+    pdone = 1;
+    g_jpref = j;
+    job_go(j);
+}
+
 static int animate(void)
 {
     int m = 0;
@@ -2034,11 +2086,13 @@ int gui_run(void)
         keys(kd & ~KEY_TOUCH, kh);
         if (animate()) g_dirty = 1;
         info_tick();
+        prefetch_tick();
         res_more_tick();
         if (dl_version() != g_dl_ver) { g_dl_ver = dl_version(); g_dirty = 1; }
         {   /* page loads first: downloads start no new files meanwhile */
             int loading = 0;
-            for (int i = 0; i < NJOBS; i++) loading |= g_jobs[i] && g_jobs[i]->type != J_INFO;
+            for (int i = 0; i < NJOBS; i++)
+                loading |= g_jobs[i] && g_jobs[i]->type != J_INFO && g_jobs[i]->type != J_PREFETCH;
             dl_yield(loading);
         }
         {   /* the update check waits for the home page (or 15 s), so it does not slow it down */

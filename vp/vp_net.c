@@ -24,6 +24,7 @@
 #define SKIP_MAX    (384 * 1024)     /* forward seeks shorter than this just read ahead */
 #define M3U_MAX     (256 * 1024)     /* max media playlist size we sniff for prefetch */
 #define PL_MAX      2                /* video + optional separate audio playlist */
+#define PF_SLOTS    (PL_MAX + 1)     /* 1 prefetch per playlist + 1 ad-hoc URL (e.g. audio m3u8) */
 
 typedef struct {
     char *url;
@@ -68,7 +69,9 @@ static LightLock g_pf_lock;
 static int g_pf_init;
 static pl_t g_pl[PL_MAX];
 static int g_pl_next;
-static pf_slot_t g_pf[PL_MAX];
+static pf_slot_t g_pf[PF_SLOTS];
+
+static void pf_start_slot(int slot, int pl_idx, int seg_idx, const char *url);
 
 static void pf_ensure_init(void)
 {
@@ -172,12 +175,18 @@ static void pl_register(const char *base, const char *text)
     }
     if (slot < 0) slot = g_pl_next++ % PL_MAX;
     old = g_pl[slot];
+    int first_reg = (old.n == 0);
+    char *seg0 = (first_reg && !g_pf[slot].s && !vp_net_abort) ? strdup(urls[0]) : NULL;
     g_pl[slot].base = bdup;
     g_pl[slot].urls = urls;
     g_pl[slot].n = n;
     LightLock_Unlock(&g_pf_lock);
     pl_free_data(&old);
     if (vp_debug) vp_log("net: indexed %d HLS segments for prefetch", n);
+    if (seg0) {
+        pf_start_slot(slot, slot, 0, seg0);
+        free(seg0);
+    }
 }
 
 /* ------------------------------------------------------------------ ring & curl callbacks */
@@ -337,16 +346,25 @@ static void dl_thread(void *arg)
     CURLcode rc = (CURLcode)pb_conn_perform(conn, &s->awaiting, &s->stop, &vp_net_abort);
     long code = 0;
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
+    char *pl_base = NULL, *pl_txt = NULL;
     if (rc == CURLE_OK && code >= 200 && code < 300 && s->m3u_state == 1 && s->m3u) {
         char *eff = NULL;
         curl_easy_getinfo(e, CURLINFO_EFFECTIVE_URL, &eff);
-        pl_register(eff && eff[0] ? eff : s->url, s->m3u);
+        pl_base = strdup(eff && eff[0] ? eff : s->url);
+        pl_txt = s->m3u;
+        s->m3u = NULL;
+        s->m3u_len = s->m3u_cap = 0;
+    } else {
+        free(s->m3u);
+        s->m3u = NULL;
+        s->m3u_len = s->m3u_cap = 0;
     }
-    free(s->m3u);
-    s->m3u = NULL;
-    s->m3u_len = s->m3u_cap = 0;
+    /* return the warm keep-alive socket before pl_register starts prefetching segment 0 */
     pb_conn_release(conn, s->url, !s->stop && !vp_net_abort && rc == CURLE_OK && code < 400);
     curl_slist_free_all(hl);
+    if (pl_base && pl_txt) pl_register(pl_base, pl_txt);
+    free(pl_base);
+    free(pl_txt);
     LightLock_Lock(&s->lock);
     if (!s->stop) {
         if (rc != CURLE_OK) s->err = (int)rc;
@@ -427,7 +445,7 @@ static vstream *pf_take(const char *url)
     pf_ensure_init();
     vstream *s = NULL;
     LightLock_Lock(&g_pf_lock);
-    for (int i = 0; i < PL_MAX; i++)
+    for (int i = 0; i < PF_SLOTS; i++)
         if (g_pf[i].s && !strcmp(g_pf[i].s->url, url)) {
             s = g_pf[i].s;
             g_pf[i].s = NULL;
@@ -435,6 +453,40 @@ static vstream *pf_take(const char *url)
         }
     LightLock_Unlock(&g_pf_lock);
     return s;
+}
+
+static void pf_start_slot(int slot, int pl_idx, int seg_idx, const char *url)
+{
+    if (!url || !url[0] || vp_net_abort || slot < 0 || slot >= PF_SLOTS) return;
+    pf_ensure_init();
+    vstream *ns = vstream_new(url);
+    if (!ns) return;
+    if (start_request(ns, 0)) { vstream_destroy(ns); return; }
+
+    vstream *old = NULL;
+    LightLock_Lock(&g_pf_lock);
+    if (!vp_net_abort) {
+        if (!g_pf[slot].s) {
+            g_pf[slot].s = ns;
+            g_pf[slot].pl_idx = pl_idx;
+            g_pf[slot].seg_idx = seg_idx;
+            ns = NULL;
+        } else if (slot >= PL_MAX) {
+            old = g_pf[slot].s;
+            g_pf[slot].s = ns;
+            g_pf[slot].pl_idx = pl_idx;
+            g_pf[slot].seg_idx = seg_idx;
+            ns = NULL;
+        }
+    }
+    LightLock_Unlock(&g_pf_lock);
+    if (old) vstream_destroy(old);
+    if (ns) vstream_destroy(ns);
+}
+
+void vp_net_prefetch_url(const char *url)
+{
+    pf_start_slot(PL_MAX, -1, -1, url);
 }
 
 /* if url is segment k of a known HLS media playlist, start prefetching segment k + 1 */
@@ -473,32 +525,18 @@ static void pf_kick(const char *url)
 
     if (stale) vstream_destroy(stale);
     if (!next_url) return;
-    if (vp_net_abort) { free(next_url); return; }
-
-    vstream *ns = vstream_new(next_url);
+    pf_start_slot(pl_idx, pl_idx, seg_idx, next_url);
     free(next_url);
-    if (!ns) return;
-    if (start_request(ns, 0)) { vstream_destroy(ns); return; }
-
-    LightLock_Lock(&g_pf_lock);
-    if (!vp_net_abort && !g_pf[pl_idx].s) {
-        g_pf[pl_idx].s = ns;
-        g_pf[pl_idx].pl_idx = pl_idx;
-        g_pf[pl_idx].seg_idx = seg_idx;
-        ns = NULL;
-    }
-    LightLock_Unlock(&g_pf_lock);
-    if (ns) vstream_destroy(ns);
 }
 
 void vp_net_cancel_prefetch(void)
 {
     pf_ensure_init();
-    vstream *old[PL_MAX] = { 0 };
+    vstream *old[PF_SLOTS] = { 0 };
     LightLock_Lock(&g_pf_lock);
-    for (int i = 0; i < PL_MAX; i++) { old[i] = g_pf[i].s; g_pf[i].s = NULL; }
+    for (int i = 0; i < PF_SLOTS; i++) { old[i] = g_pf[i].s; g_pf[i].s = NULL; }
     LightLock_Unlock(&g_pf_lock);
-    for (int i = 0; i < PL_MAX; i++) if (old[i]) vstream_destroy(old[i]);
+    for (int i = 0; i < PF_SLOTS; i++) if (old[i]) vstream_destroy(old[i]);
 }
 
 void vp_net_reset(void)

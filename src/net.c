@@ -21,6 +21,7 @@
 #ifdef __3DS__
 #include <3ds.h>
 #include <sys/socket.h>
+#include <mbedtls/ecp.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 static mbedtls_x509_crt g_cacert;
@@ -29,9 +30,18 @@ static LightLock g_locks[CURL_LOCK_DATA_LAST];
 static LightLock g_pool_lk;
 #define PLOCK()   LightLock_Lock(&g_pool_lk)
 #define PUNLOCK() LightLock_Unlock(&g_pool_lk)
+/* mbedtls 2.28 defaults to secp521r1/secp384r1 first and x25519 12th; on the 3DS's
+ * 32-bit ARM11 (software bignum math), X25519 and P-256 cut handshake CPU time 3x-10x. */
+static const mbedtls_ecp_group_id g_curves[] = {
+    MBEDTLS_ECP_DP_CURVE25519,
+    MBEDTLS_ECP_DP_SECP256R1,
+    MBEDTLS_ECP_DP_SECP384R1,
+    MBEDTLS_ECP_DP_NONE,
+};
 static CURLcode sslctx_cb(CURL *curl, void *sslctx, void *parm)
 {
     if (g_cacert_ok) mbedtls_ssl_conf_ca_chain((mbedtls_ssl_config *)sslctx, &g_cacert, NULL);
+    mbedtls_ssl_conf_curves((mbedtls_ssl_config *)sslctx, g_curves);
     return CURLE_OK;
 }
 static void lk(CURL *h, curl_lock_data d, curl_lock_access a, void *u) { LightLock_Lock(&g_locks[d]); }
@@ -174,6 +184,7 @@ void pb_curl_prepare(void *ce)
     curl_easy_setopt(e, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(e, CURLOPT_USERAGENT, UA);
     curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(e, CURLOPT_DNS_CACHE_TIMEOUT, 1800L);
     curl_easy_setopt(e, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, 20L);
     curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
@@ -300,6 +311,12 @@ char *net_get(const char *url, const char *referer, long *status, size_t *len, c
 
 char *net_get2(const char *url, const char *referer, const char *origin, long *status, size_t *len, char *err, size_t errlen)
 {
+    return net_get_to(url, referer, origin, 0, 0, status, len, err, errlen);
+}
+
+char *net_get_to(const char *url, const char *referer, const char *origin, long connect_to, long total_to,
+                 long *status, size_t *len, char *err, size_t errlen)
+{
     void *conn = pb_conn_acquire(url);
     CURL *e = pb_conn_easy(conn);
     struct curl_slist *hl = NULL;
@@ -311,7 +328,9 @@ char *net_get2(const char *url, const char *referer, const char *origin, long *s
     if (!e) { if (err) snprintf(err, errlen, "curl init failed"); return NULL; }
     curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(e, CURLOPT_TIMEOUT, 30L);
+    if (connect_to > 0) curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, connect_to);
+    curl_easy_setopt(e, CURLOPT_TIMEOUT, total_to > 0 ? total_to : 30L);
+    if (total_to > 0 && total_to < 20) curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, total_to);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(e, CURLOPT_ERRORBUFFER, eb);

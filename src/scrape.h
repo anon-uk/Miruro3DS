@@ -76,4 +76,11 @@ int ani_sources(const char *id, const char *ep, const char *mode /* "sub" | "dub
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen);
 /* a copy of the master playlist ani_pick fetched for url (malloc'd), or NULL */
 char *ani_master_text(const char *url);
+/* remember the last provider/server that played cleanly (tried first within its group) */
+void ani_prefer(const char *provider, const char *server);
+/* episode source cache helpers (5-minute TTL; Episode 1 is also cached by ani_show) */
+int ani_sources_cached(const char *id, const char *ep, const char *mode);
+void ani_sources_drop(const char *id, const char *ep);
+/* warm source list + winning master playlist in the background */
+void ani_prefetch(const char *id, const char *ep, const char *mode, int maxq);
 #endif

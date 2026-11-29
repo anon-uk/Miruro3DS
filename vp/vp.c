@@ -340,6 +340,8 @@ static char *hls_choose(const char *url)
     }
     if (!aurl[0]) return vuri;   /* audio is muxed into the variant */
     char *aabs = url_join(url, aurl);
+    /* fetch the audio playlist in parallel while ffmpeg opens the video playlist */
+    vp_net_prefetch_url(aabs);
     size_t cap = strlen(vuri) + strlen(aabs) + 512;
     char *m3u = malloc(cap);
     snprintf(m3u, cap,
@@ -1244,8 +1246,11 @@ int vp_play(const char *url, const char *referer, const char *title, char *err, 
     }
     c->fmt = avformat_alloc_context();
     c->fmt->interrupt_callback.callback = interrupt_cb;
-    c->fmt->probesize = 2 * 1024 * 1024;
-    c->fmt->max_analyze_duration = 3 * AV_TIME_BASE;
+    /* vp.c never uses r_frame_rate; fps_probe_size = 0 stops avformat_find_stream_info
+     * from software-decoding 20-40 H.264 frames on the 3DS CPU before MVD starts */
+    c->fmt->fps_probe_size = 0;
+    c->fmt->probesize = ifmt ? (1024 * 1024) : (2 * 1024 * 1024);
+    c->fmt->max_analyze_duration = ifmt ? (15 * AV_TIME_BASE / 10) : (3 * AV_TIME_BASE);
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "protocol_whitelist", "http,https,crypto,data,file,tcp,tls", 0);
     /* hls would try to reuse the previous segment's connection through ffmpeg's own http

@@ -768,18 +768,83 @@ static void ctrl_setup(const char *show, const episode_t *e, int local, int has_
 }
 
 static const episode_t *g_play_ep;   /* the episode playing (for the saved position) */
+static const char *g_play_prov, *g_play_srv;
 static u64 g_t_req;                  /* when the episode was chosen (timing in log.txt) */
 static int g_t_shown;
+
+/* background prefetch of the next episode's server list & master playlist near the end of an episode */
+typedef struct { char id[96], ep[16], mode[8]; int maxq; } next_pref_t;
+static next_pref_t g_np;
+static Thread g_np_th;
+static volatile int g_np_done;
+static int g_np_started;
+
+static void next_pref_worker(void *arg)
+{
+    (void)arg;
+    ani_prefetch(g_np.id, g_np.ep, g_np.mode, g_np.maxq);
+    g_np_done = 1;
+}
+
+static void next_pref_reap(int wait)
+{
+    if (!g_np_th) return;
+    if (!wait && !g_np_done) return;
+    threadJoin(g_np_th, U64_MAX);
+    threadFree(g_np_th);
+    g_np_th = NULL;
+    g_np_done = 0;
+}
+
+static int next_pref_stop(void)
+{
+    if (!g_np_th) return 0;
+    if (R_SUCCEEDED(threadJoin(g_np_th, 3000000000ULL))) {
+        threadFree(g_np_th);
+        g_np_th = NULL;
+        g_np_done = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static void next_pref_start(const char *id, const char *ep, const char *mode, int maxq)
+{
+    next_pref_reap(0);
+    if (g_np_th || !id || !id[0] || !ep || !ep[0]) return;
+    if (ani_sources_cached(id, ep, mode)) return;
+    snprintf(g_np.id, sizeof g_np.id, "%s", id);
+    snprintf(g_np.ep, sizeof g_np.ep, "%s", ep);
+    snprintf(g_np.mode, sizeof g_np.mode, "%s", mode);
+    g_np.maxq = maxq;
+    g_np_done = 0;
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    g_np_th = threadCreate(next_pref_worker, NULL, 96 * 1024, prio + 2, -2, false);
+}
 
 static void vp_status_cb(const char *title, const vp_state *st)
 {
     subs_take();
+    next_pref_reap(0);
     if (!g_t_shown && !st->buffering && st->pos > 0) {
         g_t_shown = 1;
+        if (g_play_prov && g_play_prov[0]) ani_prefer(g_play_prov, g_play_srv);
         app_log("timing: picture %llu ms after choosing the episode", osGetTime() - g_t_req);
     }
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
+    if (g_play_ep && !g_np_started && !g_asleep && g_dur > 60 && g_pos > g_dur - 150) {
+        int next_i = (int)(g_play_ep - g_eps) + 1;
+        if (next_i > 0 && next_i < g_neps) {
+            int li = dl_find(&g_show, g_eps[next_i].num, g_mode);
+            dl_t dd;
+            if (li < 0 || !dl_get(li, &dd) || dd.state != DL_DONE) {
+                g_np_started = 1;
+                next_pref_start(g_show.id, g_eps[next_i].num, g_mode, g_maxq);
+            }
+        }
+    }
     static u64 last_save;
     if (g_play_ep && g_pos > 20 && osGetTime() - last_save > 30000) {
         last_save = osGetTime();
@@ -1055,6 +1120,9 @@ static int play_episode_(int ei, char *msg, size_t msglen)
     int fails = 0, drops = 0;
     for (;;) {
         busy("finding servers");
+        if (g_np_th && !strcmp(g_np.id, g_show.id) && !strcmp(g_np.ep, e->num) && !strcmp(g_np.mode, g_mode))
+            next_pref_reap(1);
+        else next_pref_reap(0);
         free(g_src);
         g_src = NULL;
         u64 t0 = osGetTime();
@@ -1092,7 +1160,11 @@ static int play_episode_(int ei, char *msg, size_t msglen)
             char *mt = ani_master_text(s->url);   /* fetched by ani_pick: not again */
             vp_master_url = s->url;
             vp_master_text = mt;
+            g_play_prov = s->provider;
+            g_play_srv = s->server;
+            g_np_started = 0;
             int r = run_player(s->url, s->referer, s->origin, title, e, resume, 0, perr, sizeof perr);
+            g_play_prov = g_play_srv = NULL;
             vp_master_url = vp_master_text = NULL;
             free(mt);
             subs_join();   /* finished by now; for a reopen */
@@ -1118,6 +1190,7 @@ static int play_episode_(int ei, char *msg, size_t msglen)
                 }
                 logf_("woke up, continuing at %d:%02d\n", (int)resume / 60, (int)resume % 60);
                 if (!wait_wifi(30)) { snprintf(msg, msglen, "No Wi-Fi after sleep (stopped at %d:%02d)", (int)resume / 60, (int)resume % 60); return -1; }
+                ani_sources_drop(g_show.id, e->num);
                 break;   /* fresh server links: the old ones may have expired while asleep */
             }
             if (r < 0 && g_dur > 0 && g_pos > g_dur - 15) r = 0;   /* broke off in the end credits: count as played */
@@ -1491,6 +1564,7 @@ int main(int argc, char **argv)
     int busy_threads = gui_stop();
     dl_exit();
     upd_exit();
+    busy_threads += next_pref_stop();
 
     subs_cancel();
     subs_free(&g_subs);

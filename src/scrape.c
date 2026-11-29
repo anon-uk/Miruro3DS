@@ -31,14 +31,32 @@ static pthread_mutex_t g_mlock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 /* the master playlists the probes fetched, so the player need not fetch them again */
-#define NMC 8
+#define NMC 16
 static struct { char *url, *text; } g_mc[NMC];
 static int g_mc_next;
+
+/* last provider/server that actually started playback cleanly (tried first within its group) */
+static char g_pref_prov[24], g_pref_srv[64];
+
+/* recent episode source lists (5 min TTL so tokens stay fresh; Ep 1 is also filled by ani_show) */
+#define NSC 6
+#define SRC_TTL_S 300
+typedef struct {
+    char id[96], ep[16], mode[8];
+    source_t *v;
+    int n;
+    time_t at;
+} src_cache_t;
+static src_cache_t g_sc[NSC];
+static int g_sc_next;
 
 static void master_keep(const char *url, const char *text)
 {
     MLOCK();
-    int i = g_mc_next++ % NMC;
+    int i = -1;
+    for (int k = 0; k < NMC; k++)
+        if (g_mc[k].url && !strcmp(g_mc[k].url, url)) { i = k; break; }
+    if (i < 0) i = g_mc_next++ % NMC;
     free(g_mc[i].url);
     free(g_mc[i].text);
     g_mc[i].url = strdup(url);
@@ -54,6 +72,67 @@ char *ani_master_text(const char *url)
         if (g_mc[i].url && !strcmp(g_mc[i].url, url)) r = strdup(g_mc[i].text);
     MUNLOCK();
     return r;
+}
+
+void ani_prefer(const char *provider, const char *server)
+{
+    if (!provider || !provider[0]) return;
+    MLOCK();
+    snprintf(g_pref_prov, sizeof g_pref_prov, "%s", provider);
+    snprintf(g_pref_srv, sizeof g_pref_srv, "%s", server ? server : "");
+    MUNLOCK();
+}
+
+static void sc_put(const char *id, const char *ep, const char *mode, const source_t *v, int n)
+{
+    if (!id || !id[0] || !ep || !ep[0] || !mode || !mode[0] || !v || n <= 0) return;
+    source_t *cp = malloc((size_t)n * sizeof *cp);
+    if (!cp) return;
+    memcpy(cp, v, (size_t)n * sizeof *cp);
+    time_t now = time(NULL);
+    MLOCK();
+    int i = -1;
+    for (int k = 0; k < NSC; k++)
+        if (!strcmp(g_sc[k].id, id) && !strcmp(g_sc[k].ep, ep) && !strcmp(g_sc[k].mode, mode)) { i = k; break; }
+    if (i < 0) i = g_sc_next++ % NSC;
+    free(g_sc[i].v);
+    snprintf(g_sc[i].id, sizeof g_sc[i].id, "%s", id);
+    snprintf(g_sc[i].ep, sizeof g_sc[i].ep, "%s", ep);
+    snprintf(g_sc[i].mode, sizeof g_sc[i].mode, "%s", mode);
+    g_sc[i].v = cp;
+    g_sc[i].n = n;
+    g_sc[i].at = now;
+    MUNLOCK();
+}
+
+int ani_sources_cached(const char *id, const char *ep, const char *mode)
+{
+    if (!id || !id[0] || !ep || !ep[0] || !mode || !mode[0]) return 0;
+    time_t now = time(NULL);
+    int ok = 0;
+    MLOCK();
+    for (int k = 0; k < NSC; k++)
+        if (g_sc[k].v && !strcmp(g_sc[k].id, id) && !strcmp(g_sc[k].ep, ep) &&
+            !strcmp(g_sc[k].mode, mode) && now - g_sc[k].at < SRC_TTL_S) {
+            ok = 1;
+            break;
+        }
+    MUNLOCK();
+    return ok;
+}
+
+void ani_sources_drop(const char *id, const char *ep)
+{
+    if (!id || !id[0] || !ep || !ep[0]) return;
+    MLOCK();
+    for (int k = 0; k < NSC; k++)
+        if (g_sc[k].v && !strcmp(g_sc[k].id, id) && !strcmp(g_sc[k].ep, ep)) {
+            free(g_sc[k].v);
+            g_sc[k].v = NULL;
+            g_sc[k].n = 0;
+            g_sc[k].id[0] = 0;
+        }
+    MUNLOCK();
 }
 
 /* ------------------------------------------------------------ small helpers */
@@ -393,6 +472,9 @@ static int cmp_ep(const void *a, const void *b)
 
 #define EP_DESC_MAX 400
 
+static int is_tracks(const jval *v);
+static int ani_sources_extract_(const jval *tracks, const char *mode, source_t **out);
+
 int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t errlen)
 {
     *out = NULL;
@@ -439,6 +521,15 @@ int ani_show(const char *id, anime_t *info, episode_t **out, char *err, size_t e
         clean_desc(pp, (L < EP_DESC_MAX ? L : EP_DESC_MAX) + 16, ds);
         x->desc = pp;
         pp += strlen(pp) + 1;
+    }
+    {   /* ani_show fetched ?ep=1: keep its tracks so opening Episode 1 skips a network round-trip */
+        const jval *tracks = js_find(d, "tracks", is_tracks);
+        if (tracks) {
+            source_t *sv = NULL;
+            int sn;
+            if ((sn = ani_sources_extract_(tracks, "sub", &sv)) > 0) { sc_put(id, "1", "sub", sv, sn); free(sv); }
+            if ((sn = ani_sources_extract_(tracks, "dub", &sv)) > 0) { sc_put(id, "1", "dub", sv, sn); free(sv); }
+        }
     }
     js_free(d);
     /* like ani-cli's sort -nu */
@@ -529,14 +620,15 @@ static int add_provider(const char *track, const jval *prov, int want_subs, sour
     return added;
 }
 
-int ani_sources(const char *id, const char *ep, const char *mode, source_t **out, char *err, size_t errlen)
+static int same_group(const source_t *a, const source_t *b)
+{
+    return !strcmp(a->track, b->track) && !a->subs[0] == !b->subs[0];
+}
+
+static int ani_sources_extract_(const jval *tracks, const char *mode, source_t **out)
 {
     *out = NULL;
-    char url[300];
-    snprintf(url, sizeof url, ANI_BASE "/watch/%s/x?ep=%s", id, ep);
-    jdoc *d = get_data(url, err, errlen);
-    if (!d) return -1;
-    const jval *tracks = js_find(d, "tracks", is_tracks);
+    if (!tracks) return 0;
     /* ani-cli tries ssub, then sub; here: soft subs with an English track, then hard subs,
      * then soft subs without English text. dub is dub only. */
     static const struct { const char *track; int subs; } sub_order[] = { { "ssub", 1 }, { "sub", -1 }, { "ssub", 0 } },
@@ -545,6 +637,7 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
     int passes = dub ? 1 : 3;
     int cap = 32, n = 0;
     source_t *v = calloc(cap, sizeof *v);
+    if (!v) return 0;
     for (int p = 0; p < passes; p++) {
         const char *want = dub ? dub_order[p].track : sub_order[p].track;
         int ws = dub ? dub_order[p].subs : sub_order[p].subs;
@@ -556,13 +649,85 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
                 add_provider(name, js_val(pv), ws, &v, &n, &cap);
         }
     }
+    if (!n) { free(v); return 0; }
+    *out = v;
+    return n;
+}
+
+/* stably move the last proven-working provider/server to the front of each preference group */
+static void apply_pref(source_t *v, int n)
+{
+    char prov[24], srv[64];
+    MLOCK();
+    snprintf(prov, sizeof prov, "%s", g_pref_prov);
+    snprintf(srv, sizeof srv, "%s", g_pref_srv);
+    MUNLOCK();
+    if (!prov[0] || n < 2) return;
+    source_t *tmp = malloc((size_t)n * sizeof *tmp);
+    if (!tmp) return;
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        while (j < n && same_group(&v[i], &v[j])) j++;
+        int w = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            for (int k = i; k < j; k++) {
+                int exact = !strcmp(v[k].provider, prov) && srv[0] && !strcmp(v[k].server, srv);
+                int samep = !exact && !strcmp(v[k].provider, prov);
+                int want = pass == 0 ? exact : pass == 1 ? samep : (!exact && !samep);
+                if (want) tmp[w++] = v[k];
+            }
+        }
+        memcpy(&v[i], tmp, (size_t)(j - i) * sizeof *v);
+        i = j;
+    }
+    free(tmp);
+}
+
+int ani_sources(const char *id, const char *ep, const char *mode, source_t **out, char *err, size_t errlen)
+{
+    *out = NULL;
+    /* check fresh in-memory cache (populated by ani_show for Ep 1, previous calls, or ani_prefetch) */
+    {
+        time_t now = time(NULL);
+        source_t *cp = NULL;
+        int cn = 0;
+        MLOCK();
+        for (int k = 0; k < NSC; k++)
+            if (g_sc[k].v && !strcmp(g_sc[k].id, id) && !strcmp(g_sc[k].ep, ep) &&
+                !strcmp(g_sc[k].mode, mode) && now - g_sc[k].at < SRC_TTL_S) {
+                cp = malloc((size_t)g_sc[k].n * sizeof *cp);
+                if (cp) { memcpy(cp, g_sc[k].v, (size_t)g_sc[k].n * sizeof *cp); cn = g_sc[k].n; }
+                break;
+            }
+        MUNLOCK();
+        if (cp && cn > 0) {
+            apply_pref(cp, cn);
+            *out = cp;
+            return cn;
+        }
+        free(cp);
+    }
+
+    char url[300];
+    snprintf(url, sizeof url, ANI_BASE "/watch/%s/x?ep=%s", id, ep);
+    jdoc *d = get_data(url, err, errlen);
+    if (!d) return -1;
+    const jval *tracks = js_find(d, "tracks", is_tracks);
+    source_t *v = NULL, *other = NULL;
+    int n = ani_sources_extract_(tracks, mode, &v);
+    const char *omode = !strcmp(mode, "dub") ? "sub" : "dub";
+    int on = ani_sources_extract_(tracks, omode, &other);
     js_free(d);
+    if (n > 0) sc_put(id, ep, mode, v, n);
+    if (on > 0) { sc_put(id, ep, omode, other, on); free(other); }
     if (!n) {
         free(v);
         if (!tracks) set_err(err, errlen, "miruro has no video for this episode%s", "");
         else set_err(err, errlen, "no %s source for this episode", mode);
         return -1;
     }
+    apply_pref(v, n);
     *out = v;
     return n;
 }
@@ -599,17 +764,19 @@ static int master_fit(const char *m3u, int maxq, int *wout)
     return best;
 }
 
-static int same_group(const source_t *a, const source_t *b)
-{
-    return !strcmp(a->track, b->track) && !a->subs[0] == !b->subs[0];
-}
-
 static int probe(source_t *s, int maxq)
 {
     if (!s->hls) return s->height > 0 ? (s->height <= maxq ? s->height : -1) : 1;
+    char *m = ani_master_text(s->url);
+    if (m) {
+        int h = master_fit(m, maxq, &s->width);
+        free(m);
+        return h;
+    }
     long st;
     char e[200];
-    char *m = net_get2(s->url, s->referer, s->origin, &st, NULL, e, sizeof e);
+    /* short timeouts so a dead or hanging mirror fails over quickly instead of stalling 15-30 s */
+    m = net_get_to(s->url, s->referer, s->origin, 5L, 10L, &st, NULL, e, sizeof e);
     int h;
     if (!m || st != 200 || !strstr(m, "#EXTM3U")) h = -2;
     else { h = master_fit(m, maxq, &s->width); master_keep(s->url, m); }
@@ -642,4 +809,14 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
     snprintf(m, sizeof m, "%dp", maxq);
     set_err(err, errlen, "no stream up to %s found (only larger ones?)", m);
     return -1;
+}
+
+void ani_prefetch(const char *id, const char *ep, const char *mode, int maxq)
+{
+    if (!id || !id[0] || !ep || !ep[0] || !mode || !mode[0]) return;
+    source_t *src = NULL;
+    char err[200];
+    int n = ani_sources(id, ep, mode, &src, err, sizeof err);
+    if (n > 0) ani_pick(src, n, maxq, err, sizeof err);
+    free(src);
 }
