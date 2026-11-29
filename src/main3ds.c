@@ -768,10 +768,16 @@ static void ctrl_setup(const char *show, const episode_t *e, int local, int has_
 }
 
 static const episode_t *g_play_ep;   /* the episode playing (for the saved position) */
+static u64 g_t_req;                  /* when the episode was chosen (timing in log.txt) */
+static int g_t_shown;
 
 static void vp_status_cb(const char *title, const vp_state *st)
 {
     subs_take();
+    if (!g_t_shown && !st->buffering && st->pos > 0) {
+        g_t_shown = 1;
+        app_log("timing: picture %llu ms after choosing the episode", osGetTime() - g_t_req);
+    }
     g_dur = st->dur;
     if ((!st->buffering || st->pos > 0) && !g_asleep) g_pos = st->pos;
     static u64 last_save;
@@ -946,13 +952,11 @@ static int run_player(const char *url, const char *referer, const char *origin, 
     if (g_gui) video_screens(e);
     ctrl_setup(g_show.title, e, local, (int)(e - g_eps) + 1 < g_neps);
     ctrl_present();
-    dl_pause(1);   /* the network and the memory are the player's */
     g_play_ep = e;
     g_playing = 1;
     int r = vp_play(url, referer, title, perr, cap);
     g_playing = 0;
     g_play_ep = NULL;
-    dl_pause(0);
     {   /* where it stopped, for the next time (after sleep: where the lid closed) */
         double at = g_asleep ? g_sleep_pos : g_pos;
         if (at > 0 || g_dur > 0) pos_put(&g_show, e->num, at, g_dur);
@@ -1008,7 +1012,21 @@ static int play_local(int li, episode_t *e, const char *title, char *msg, size_t
 }
 
 /* resolve + play episode index ei; returns 0 played, 1 next requested/finished, <0 error */
+static int play_episode_(int ei, char *msg, size_t msglen);
+
+/* downloads wait from the first request for the episode until the player is done (they took
+ * the Wi-Fi and the CPU while the servers were checked and the video opened) */
 int play_episode(int ei, char *msg, size_t msglen)
+{
+    dl_pause(1);
+    g_t_req = osGetTime();
+    g_t_shown = 0;
+    int r = play_episode_(ei, msg, msglen);
+    dl_pause(0);
+    return r;
+}
+
+static int play_episode_(int ei, char *msg, size_t msglen)
 {
     episode_t *e = &g_eps[ei];
     char title[260], err[200];
@@ -1039,12 +1057,16 @@ int play_episode(int ei, char *msg, size_t msglen)
         busy("finding servers");
         free(g_src);
         g_src = NULL;
+        u64 t0 = osGetTime();
         g_nsrc = ani_sources(g_show.id, e->num, g_mode, &g_src, err, sizeof err);
+        app_log("timing: servers %llu ms", osGetTime() - t0);
         if (g_nsrc <= 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
         logf_("%d servers\n", g_nsrc);
         for (;;) {
             busy("checking streams");
+            u64 t1 = osGetTime();
             int k = ani_pick(g_src, g_nsrc, g_maxq, err, sizeof err);
+            app_log("timing: stream check %llu ms", osGetTime() - t1);
             if (k < 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
             source_t *s = &g_src[k];
             if (g_logf) {
@@ -1457,7 +1479,6 @@ int main(int argc, char **argv)
     if (ft_init("romfs:/NotoSans-SemiBold.ttf")) app_log("font: romfs:/NotoSans-SemiBold.ttf missing, classic subtitles");
     dl_config(g_eco, g_dlpar);
     dl_init();
-    if (g_updchk) upd_check();
 
     for (;;) {   /* the graphical or the classic interface, switchable in either */
         int sw;

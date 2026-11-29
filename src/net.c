@@ -14,36 +14,12 @@
 #include <3ds.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
-#include <mbedtls/ssl_ciphersuites.h>
 static mbedtls_x509_crt g_cacert;
 static int g_cacert_ok;
 static LightLock g_locks[CURL_LOCK_DATA_LAST];
-/* cipher suites: ChaCha20-Poly1305 first. The 3DS's ARM11 has no AES instructions, and
- * ChaCha20 is the cheaper cipher in software, so a server that honours the client's order
- * (most do) decrypts faster here; every other suite mbedtls has follows, unchanged. */
-static int g_suites[256];
-static void suites_init(void)
-{
-    static const int first[] = {
-        MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-        MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-        MBEDTLS_TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-    };
-    int n = 0;
-    for (size_t i = 0; i < sizeof first / sizeof *first; i++)
-        if (mbedtls_ssl_ciphersuite_from_id(first[i])) g_suites[n++] = first[i];
-    for (const int *p = mbedtls_ssl_list_ciphersuites(); *p && n < 255; p++) {
-        int dup = 0;
-        for (int k = 0; k < n; k++) dup |= g_suites[k] == *p;
-        if (!dup) g_suites[n++] = *p;
-    }
-    g_suites[n] = 0;
-}
-
 static CURLcode sslctx_cb(CURL *curl, void *sslctx, void *parm)
 {
     if (g_cacert_ok) mbedtls_ssl_conf_ca_chain((mbedtls_ssl_config *)sslctx, &g_cacert, NULL);
-    if (g_suites[0]) mbedtls_ssl_conf_ciphersuites((mbedtls_ssl_config *)sslctx, g_suites);
     return CURLE_OK;
 }
 static void lk(CURL *h, curl_lock_data d, curl_lock_access a, void *u) { LightLock_Lock(&g_locks[d]); }
@@ -72,7 +48,6 @@ int net_init(const char *ca_bundle)
         if (r != 0) net_log("[tls] CA bundle: %d (%s)\n", r, g_cacert_ok ? "partly ok" : "FAILED");
     }
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) LightLock_Init(&g_locks[i]);
-    suites_init();
 #else
     (void)ca_bundle;
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) pthread_mutex_init(&g_locks[i], NULL);

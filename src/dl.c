@@ -39,7 +39,8 @@ static dl_t *g_dl;
 static int g_n;
 static volatile unsigned g_ver;
 static volatile int g_quit, g_pause, g_stop, g_fail, g_abort, g_started;
-static volatile int g_eco, g_par = 4;    /* settings: one core only, segments at once (1-9) */
+static volatile int g_eco, g_par = 4;
+static volatile int g_yield;          /* pages or a stream are loading: no new segments meanwhile */    /* settings: one core only, segments at once (1-9) */
 static char g_cur[64];              /* folder being downloaded ("" none) */
 static volatile int g_cur_removed;  /* ... and it was removed meanwhile: delete when it stops */
 
@@ -379,6 +380,7 @@ static void *fetcher(void *arg)
     int slot = (int)(intptr_t)arg;
     void *h = NULL;   /* this fetcher's connection, kept from file to file */
     while (!g_abort) {
+        if (g_yield) { nap(100); continue; }   /* the current file finished; the next one waits */
         LOCK();
         int i = pl->next < pl->list->n ? pl->next++ : -1;
         UNLOCK();
@@ -473,7 +475,9 @@ static void pool_run(int n, int eco)
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
     /* the system core runs the network services too: lend the app only a quarter of it */
-    int core1 = !eco && n >= 3 && R_SUCCEEDED(APT_SetAppCpuTimeLimit(25));
+    u32 old_limit = 0;
+    int core1 = !eco && n >= 3 && R_SUCCEEDED(APT_GetAppCpuTimeLimit(&old_limit)) && R_SUCCEEDED(APT_SetAppCpuTimeLimit(25));
+    prio += 1;   /* below the download manager, the interface and page loads */
     static const int spread[3] = { 2, -2, 1 };
     g_pool.running = n;
     for (int i = 0; i < n; i++) {
@@ -490,6 +494,7 @@ static void pool_run(int n, int eco)
     if (!nt) { g_pool.running = 1; fetcher(NULL); }   /* no thread could be made: here */
     else pool_watch();
     for (int i = 0; i < nt; i++) { threadJoin(th[i], U64_MAX); threadFree(th[i]); }
+    if (core1) APT_SetAppCpuTimeLimit(old_limit ? old_limit : 5);   /* the system core back to the system */
 #else
     pthread_t th[9];
     int nt = 0;
@@ -758,6 +763,8 @@ void dl_exit(void)
 #endif
     g_started = 0;
 }
+
+void dl_yield(int on) { g_yield = on; }
 
 void dl_config(int eco, int parallel)
 {

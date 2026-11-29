@@ -617,56 +617,10 @@ static int probe(source_t *s, int maxq)
     return h;
 }
 
-/* the first servers of the preferred group are checked at the same time (each check is one
- * HTTPS request; one after the other they added up to seconds before a video opened) */
-typedef struct { source_t *s; int maxq; } probe_job;
-#ifdef __3DS__
-static void probe_th(void *a) { probe_job *j = a; j->s->height = probe(j->s, j->maxq); }
-#else
-static void *probe_th(void *a) { probe_job *j = a; j->s->height = probe(j->s, j->maxq); return NULL; }
-#endif
-
-static void probe_ahead(source_t *v, int n, int maxq)
-{
-    probe_job jobs[4];
-    int nj = 0, first = -1;
-    for (int i = 0; i < n && nj < 4; i++) {
-        source_t *s = &v[i];
-        if (s->height == -3) continue;
-        if (first < 0) first = i;
-        if (!same_group(&v[first], s)) break;
-        if (s->height || !s->hls) continue;
-        int dup = 0;   /* one per provider host (the others are mirrors, see ani_pick) */
-        for (int k = 0; k < nj; k++)
-            dup |= !strcmp(jobs[k].s->provider, s->provider) && !strcmp(jobs[k].s->referer, s->referer);
-        if (!dup) jobs[nj++] = (probe_job){ s, maxq };
-    }
-    if (nj < 2) return;   /* nothing to overlap */
-#ifdef __3DS__
-    Thread th[4];
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    for (int i = 0; i < nj; i++) th[i] = threadCreate(probe_th, &jobs[i], 96 * 1024, prio, -2, false);
-    for (int i = 0; i < nj; i++) {
-        if (th[i]) { threadJoin(th[i], U64_MAX); threadFree(th[i]); }
-        else probe_th(&jobs[i]);
-    }
-#else
-    pthread_t th[4];
-    int ok[4];
-    for (int i = 0; i < nj; i++) ok[i] = !pthread_create(&th[i], NULL, probe_th, &jobs[i]);
-    for (int i = 0; i < nj; i++) {
-        if (ok[i]) pthread_join(th[i], NULL);
-        else probe_th(&jobs[i]);
-    }
-#endif
-}
-
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
 {
     int best = -1, probes = 0;
     const source_t *skip = NULL;
-    probe_ahead(v, n, maxq);
     for (int i = 0; i < n && probes < 8; i++) {
         source_t *s = &v[i];
         /* groups (soft subs, hard subs, soft without English) are in preference order:

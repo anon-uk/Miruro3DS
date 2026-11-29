@@ -38,7 +38,9 @@ void dl_exit(void);         /* stop the worker (a running download continues nex
 void dl_pause(int on);
 /* eco: segment downloads on the app core only (less power); else also on the New 3DS's extra core.
  * parallel: segments downloaded at once, 1-9. Used from the next episode / restart of the queue on. */
-void dl_config(int eco, int parallel);      /* while a video plays: the network and memory are the player's */
+void dl_config(int eco, int parallel);
+/* pages or a stream are loading: downloads finish their current files but start no new ones */
+void dl_yield(int on);      /* while a video plays: the network and memory are the player's */
 
 /* queue an episode; 0 queued, 1 already there (queued, running or done), <0 error */
 int dl_add(const anime_t *a, const episode_t *e, const char *mode, int maxq);

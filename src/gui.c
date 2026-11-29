@@ -164,6 +164,7 @@ static job_t *g_jhome, *g_jsearch, *g_jshow, *g_jcovers, *g_jinfo;   /* the ones
 static void job_main(void *arg)
 {
     job_t *j = arg;
+    u64 t0 = osGetTime();
     switch (j->type) {
     case J_HOME:
         j->rc = ani_home(&j->home, j->err, sizeof j->err);
@@ -205,6 +206,7 @@ static void job_main(void *arg)
         j->rc = 0;
         break;
     }
+    app_log("timing: page load %d took %llu ms", j->type, osGetTime() - t0);
     j->done = 1;
 }
 
@@ -2034,6 +2036,20 @@ int gui_run(void)
         info_tick();
         res_more_tick();
         if (dl_version() != g_dl_ver) { g_dl_ver = dl_version(); g_dirty = 1; }
+        {   /* page loads first: downloads start no new files meanwhile */
+            int loading = 0;
+            for (int i = 0; i < NJOBS; i++) loading |= g_jobs[i] && g_jobs[i]->type != J_INFO;
+            dl_yield(loading);
+        }
+        {   /* the update check waits for the home page (or 15 s), so it does not slow it down */
+            static int upd_started;
+            static u64 t_start;
+            if (!t_start) t_start = now_ms();
+            if (!upd_started && g_updchk && (g_home_st == 2 || g_home_st < 0 || now_ms() - t_start > 15000)) {
+                upd_started = 1;
+                upd_check();
+            }
+        }
         {
             static int last_upd = -1;
             char v[32], e[160];
