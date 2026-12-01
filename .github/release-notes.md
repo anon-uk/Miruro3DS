@@ -4,6 +4,10 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.6
+- **Dub audio selection.** Dub mode prefers English when a stream offers multiple audio tracks, including for new offline downloads. An existing download that contains only Japanese audio needs to be downloaded again in Dub mode.
+- **HOME Menu resume.** The player releases the video and audio hardware before entering the HOME Menu. Returning to the app reopens the episode near where you left off.
+
 ### New in 0.4.5
 - **Faster mirror selection.** Checks up to two streaming mirrors at a time and moves on as soon as one reaches the requested quality. Subtitle preferences and the maximum playback quality still apply.
 - **Background network filtering.** Blocks requests and redirects to known ad, tracker, phishing, and malware domains using a bundled HaGeZi blocklist. It filters Miruro3DS traffic by domain, so ads on the same host as an allowed video can still play.

@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include "scrape.h"
 
-#define VERSION "0.4.5"
+#define VERSION "0.4.6"
 #define HIST_MAX 40
 
 /* key: "al:<anilist>:<miruro id>", "mi:<miruro id>", or a 0.1.x hianime slug */
@@ -40,7 +40,7 @@ extern anime_t g_show;
 extern episode_t *g_eps;
 extern int g_neps;
 /* 0 played, 1 next episode requested (X) / finished, <0 error; msg says what happened */
-int play_episode(int ei, char *msg, size_t msglen);
+int play_episode(int ei, const char *mode, char *msg, size_t msglen);
 
 void app_log(const char *fmt, ...);
 /* battery charge in percent (-1 unknown); *charging set when plugged in (may be NULL) */

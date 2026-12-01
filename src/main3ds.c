@@ -671,7 +671,8 @@ static void pos_put(const anime_t *a, const char *ep, double pos, double dur)
 /* ------------------------------------------------------------ player glue */
 static double g_dur, g_pos;
 static int g_next_req;
-static volatile int g_playing, g_woke;   /* lid opened again while the player ran */
+static const char *g_play_mode;
+static volatile int g_playing, g_woke;   /* resume after sleep or HOME */
 static volatile int g_asleep;            /* lid closed while playing: the position is frozen */
 static double g_sleep_pos;               /* where the picture was when the lid closed */
 static volatile int g_reopen;            /* screen width changed during playback */
@@ -837,11 +838,11 @@ static void vp_status_cb(const char *title, const vp_state *st)
     if (g_play_ep && !g_np_started && !g_asleep && g_dur > 60 && g_pos > g_dur - 150) {
         int next_i = (int)(g_play_ep - g_eps) + 1;
         if (next_i > 0 && next_i < g_neps) {
-            int li = dl_find(&g_show, g_eps[next_i].num, g_mode);
+            int li = dl_find(&g_show, g_eps[next_i].num, g_play_mode);
             dl_t dd;
             if (li < 0 || !dl_get(li, &dd) || dd.state != DL_DONE) {
                 g_np_started = 1;
-                next_pref_start(g_show.id, g_eps[next_i].num, g_mode, g_maxq);
+                next_pref_start(g_show.id, g_eps[next_i].num, g_play_mode, g_maxq);
             }
         }
     }
@@ -983,7 +984,7 @@ static void play_header(const episode_t *e)
 }
 
 /* graphical interface -> player: the classic status console on the bottom screen */
-static void video_screens(const episode_t *e)
+static void video_screens(const episode_t *e, const char *mode)
 {
     gui_suspend();
     consoleInit(GFX_BOTTOM, &bot);
@@ -992,14 +993,14 @@ static void video_screens(const episode_t *e)
     consoleSetWindow(&setc, 1, SET_Y + 1, 40, 30 - SET_Y);
     for (int i = 0; i < S_COUNT; i++) g_hit_row[i] = -9;
     consoleSelect(&bot);
-    printf("\x1b[36;1mMiruro3DS " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", g_mode, g_subs_on ? "on" : "off", g_maxq);
+    printf("\x1b[36;1mMiruro3DS " VERSION "\x1b[0m  \x1b[33m%s\x1b[0m  subs \x1b[33m%s\x1b[0m  max \x1b[33m%dp\x1b[0m\n", mode, g_subs_on ? "on" : "off", g_maxq);
     printf("\x1b[2m---------------------------------------\x1b[0m\n");
     play_header(e);
 }
 
 /* one vp_play run with the screens, the touch controls and the player's settings set up */
 static int run_player(const char *url, const char *referer, const char *origin, const char *title,
-                      const episode_t *e, double resume, int local, char *perr, size_t cap)
+                      const episode_t *e, double resume, int local, const char *mode, char *perr, size_t cap)
 {
     g_dur = 0;
     g_pos = resume;
@@ -1014,19 +1015,32 @@ static int run_player(const char *url, const char *referer, const char *origin, 
     vp_start_at = resume;
     overlay_set_width(g_wide ? 800 : 400);   /* subtitles at the top screen's real width */
     vp_sub_w = overlay_width();
-    if (g_gui) video_screens(e);
+    if (g_gui) video_screens(e, mode);
     ctrl_setup(g_show.title, e, local, (int)(e - g_eps) + 1 < g_neps);
     ctrl_present();
     g_play_ep = e;
+    g_play_mode = mode;
     g_playing = 1;
-    int r = vp_play(url, referer, title, perr, cap);
+    int r = vp_play(url, referer, title, !strcmp(mode, "dub"), perr, cap);
     g_playing = 0;
     g_play_ep = NULL;
+    g_play_mode = NULL;
     {   /* where it stopped, for the next time (after sleep: where the lid closed) */
         double at = g_asleep ? g_sleep_pos : g_pos;
         if (at > 0 || g_dur > 0) pos_put(&g_show, e->num, at, g_dur);
     }
     vp_start_at = 0;
+    if (r == VP_PLAY_HOME) {
+        if (!aptShouldClose()) {
+            app_log("playback released for HOME at %.1fs", g_pos);
+            aptJumpToHomeMenu();
+            if (!aptShouldClose()) {
+                g_woke = 1;
+                if (g_bot_off) bottom_light(0);
+            }
+        }
+        r = 0;
+    }
     if (g_gui) gui_resume();
     else consoles_init();   /* the player owned the top screen, the controls the bottom one */
     return r;
@@ -1047,7 +1061,7 @@ static char *read_file(const char *path)
 }
 
 /* a downloaded episode, from the SD card (no Wi-Fi needed) */
-static int play_local(int li, episode_t *e, const char *title, char *msg, size_t msglen)
+static int play_local(int li, episode_t *e, const char *title, const char *mode, char *msg, size_t msglen)
 {
     char url[320], sp[320], perr[160];
     if (dl_paths(li, url, sizeof url, sp, sizeof sp)) { snprintf(msg, msglen, "Episode %s: the download is incomplete", e->num); return -1; }
@@ -1065,7 +1079,7 @@ static int play_local(int li, episode_t *e, const char *title, char *msg, size_t
     if (resume > 3) resume -= 3;
     for (;;) {
         busy(resume > 0 ? "reopening the download" : "opening the download");
-        int r = run_player(url, "", "", title, e, resume, 1, perr, sizeof perr);
+        int r = run_player(url, "", "", title, e, resume, 1, mode, perr, sizeof perr);
         if (g_asleep) { g_woke = 0; g_asleep = 0; resume = g_sleep_pos > 3 ? g_sleep_pos - 2 : 0; continue; }
         if (g_woke) { g_woke = 0; resume = g_pos > 3 ? g_pos - 2 : 0; continue; }
         if (g_reopen) { resume = g_pos > 1 ? g_pos - 1 : 0; continue; }
@@ -1077,35 +1091,35 @@ static int play_local(int li, episode_t *e, const char *title, char *msg, size_t
 }
 
 /* resolve + play episode index ei; returns 0 played, 1 next requested/finished, <0 error */
-static int play_episode_(int ei, char *msg, size_t msglen);
+static int play_episode_(int ei, const char *mode, char *msg, size_t msglen);
 
 /* downloads wait from the first request for the episode until the player is done (they took
  * the Wi-Fi and the CPU while the servers were checked and the video opened) */
-int play_episode(int ei, char *msg, size_t msglen)
+int play_episode(int ei, const char *mode, char *msg, size_t msglen)
 {
     dl_pause(1);
     g_t_req = osGetTime();
     g_t_shown = 0;
-    int r = play_episode_(ei, msg, msglen);
+    int r = play_episode_(ei, mode, msg, msglen);
     dl_pause(0);
     return r;
 }
 
-static int play_episode_(int ei, char *msg, size_t msglen)
+static int play_episode_(int ei, const char *mode, char *msg, size_t msglen)
 {
     episode_t *e = &g_eps[ei];
     char title[260], err[200];
     snprintf(title, sizeof title, "%s - Episode %s", g_show.title, e->num);
     {   /* downloaded: play it from the SD card */
-        int li = dl_find(&g_show, e->num, g_mode);
+        int li = dl_find(&g_show, e->num, mode);
         dl_t d;
-        if (li >= 0 && dl_get(li, &d) && d.state == DL_DONE) return play_local(li, e, title, msg, msglen);
+        if (li >= 0 && dl_get(li, &d) && d.state == DL_DONE) return play_local(li, e, title, mode, msg, msglen);
     }
     if (!g_gui) {
         bottom_help("");
         play_header(e);
         consoleClear();
-        printf("\x1b[12;1H   Fetching episode %s (%s)...\n   B is ignored until the stream opens.", e->num, g_mode);
+        printf("\x1b[12;1H   Fetching episode %s (%s)...\n   B is ignored until the stream opens.", e->num, mode);
         present();
     }
 
@@ -1120,13 +1134,13 @@ static int play_episode_(int ei, char *msg, size_t msglen)
     int fails = 0, drops = 0;
     for (;;) {
         busy("finding servers");
-        if (g_np_th && !strcmp(g_np.id, g_show.id) && !strcmp(g_np.ep, e->num) && !strcmp(g_np.mode, g_mode))
+        if (g_np_th && !strcmp(g_np.id, g_show.id) && !strcmp(g_np.ep, e->num) && !strcmp(g_np.mode, mode))
             next_pref_reap(1);
         else next_pref_reap(0);
         free(g_src);
         g_src = NULL;
         u64 t0 = osGetTime();
-        g_nsrc = ani_sources(g_show.id, e->num, g_mode, &g_src, err, sizeof err);
+        g_nsrc = ani_sources(g_show.id, e->num, mode, &g_src, err, sizeof err);
         app_log("timing: servers %llu ms", osGetTime() - t0);
         if (g_nsrc <= 0) { snprintf(msg, msglen, "Episode %s: %s", e->num, err); return -1; }
         logf_("%d servers\n", g_nsrc);
@@ -1163,7 +1177,7 @@ static int play_episode_(int ei, char *msg, size_t msglen)
             g_play_prov = s->provider;
             g_play_srv = s->server;
             g_np_started = 0;
-            int r = run_player(s->url, s->referer, s->origin, title, e, resume, 0, perr, sizeof perr);
+            int r = run_player(s->url, s->referer, s->origin, title, e, resume, 0, mode, perr, sizeof perr);
             g_play_prov = g_play_srv = NULL;
             vp_master_url = vp_master_text = NULL;
             free(mt);
@@ -1228,7 +1242,7 @@ static void episode_session(int ei)
 {
     char msg[256];
     for (;;) {
-        int r = play_episode(ei, msg, sizeof msg);
+        int r = play_episode(ei, g_mode, msg, sizeof msg);
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X during playback: straight to next */
         bottom_on();
         static const char *opts[] = { "next", "replay", "previous", "select episode", "back to search" };

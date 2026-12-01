@@ -8,6 +8,7 @@
 #include "net.h"
 #include "pb.h"
 #include "scrape.h"
+#include "hls.h"
 
 static void make_source(source_t *s, const char *base, const char *path, const char *track)
 {
@@ -29,6 +30,29 @@ static double now(void)
     struct timespec ts;
     assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
     return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void check_dub(const char *base)
+{
+    static const char master[] =
+        "#EXTM3U\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",LANGUAGE=\"ja\",NAME=\"Japanese\",DEFAULT=YES,URI=\"ja.m3u8\"\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"main\",ASSOC-LANGUAGE=\"ja\",LANGUAGE=\"en-US\",NAME=\"English, Stereo\",URI=\"en.m3u8\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=10000,RESOLUTION=640x480,AUDIO=\"main\"\nvideo.m3u8\n";
+    hls_variant_t variant;
+    assert(!hls_pick_variant(master, 480, 0, &variant) && !strcmp(variant.audio, "ja.m3u8"));
+    assert(!hls_pick_variant(master, 480, 1, &variant) && !strcmp(variant.audio, "en.m3u8"));
+    assert(variant.language == AUDIO_ENGLISH);
+    assert(audio_language("eng", NULL) == AUDIO_ENGLISH);
+    assert(audio_language("und", "English (US)") == AUDIO_ENGLISH);
+    assert(audio_language("jpn", "English subtitles") == AUDIO_JAPANESE);
+
+    source_t sources[2] = {0};
+    char err[160];
+    make_source(&sources[0], base, "/japanese-only", "dub");
+    make_source(&sources[1], base, "/untagged", "dub");
+    assert(ani_pick(sources, 1, 720, err, sizeof err) < 0 && strstr(err, "no dubbed audio"));
+    assert(ani_pick(sources, 2, 720, err, sizeof err) == 1);
 }
 
 int main(int argc, char **argv)
@@ -84,6 +108,7 @@ int main(int argc, char **argv)
     assert(ani_pick(quality, 3, 720, err, sizeof err) == 1);
     assert(quality[1].height == 480 && quality[2].height == 0);
 
+    check_dub(argv[1]);
     net_exit();
     puts("Network filter, redirects, connection reuse, and stream selection passed");
     return 0;

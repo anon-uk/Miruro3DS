@@ -48,7 +48,7 @@ typedef struct {
     char referer[256], origin[128];
     int hls;
     char subs[1024];     /* this provider's English subtitle file, or "" */
-    int height;          /* set by ani_pick: 0 not checked, >0 best fitting variant, -1 none fits, -2 failed;
+    int height;          /* set by ani_pick: 0 unchecked, >0 best fitting variant, -1 none fits, -2 failed, -4 no dub;
                           * the caller sets -3 when playback failed, so the next ani_pick skips it */
     int width;
 } source_t;

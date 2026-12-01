@@ -707,7 +707,7 @@ static void play_selected(void)
         job_free(j);
     }
     for (;;) {
-        r = play_episode(ei, msg, sizeof msg);
+        r = play_episode(ei, g_mode, msg, sizeof msg);
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }   /* X while playing: straight on */
         break;
     }
@@ -1209,17 +1209,13 @@ static void dl_play(int i)
     g_eps = v;
     g_neps = k;
     g_show_st = 0;   /* not an opened anime page */
-    char mode[8];
-    snprintf(mode, sizeof mode, "%s", g_mode);
-    snprintf(g_mode, sizeof g_mode, "%s", d.mode);
     char msg[256] = "";
     int r;
     for (;;) {
-        r = play_episode(ei, msg, sizeof msg);
+        r = play_episode(ei, d.mode, msg, sizeof msg);
         if (r == 1 && ei + 1 < g_neps) { ei++; continue; }
         break;
     }
-    snprintf(g_mode, sizeof g_mode, "%s", mode);
     g_busy = NULL;
     if (g_bot_off) { g_bot_off = 0; bottom_light(1); }
     build_shelves();

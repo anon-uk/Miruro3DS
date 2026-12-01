@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include "dl.h"
 #include "net.h"
+#include "hls.h"
 
 #ifdef __3DS__
 #include <3ds.h>
@@ -159,19 +160,6 @@ static char *url_join(const char *base, const char *rel)
     return out;
 }
 
-static int attr_str(const char *line, const char *key, char *out, size_t cap)
-{
-    const char *p = strstr(line, key);
-    out[0] = 0;
-    if (!p) return 0;
-    p += strlen(key);
-    size_t n = 0;
-    if (*p == '"') { p++; while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++; }
-    else while (*p && *p != ',' && *p != '\r' && *p != '\n' && n + 1 < cap) out[n++] = *p++;
-    out[n] = 0;
-    return 1;
-}
-
 void dl_free_list(dl_list_t *l)
 {
     for (int i = 0; i < l->n; i++) { free(l->url[i]); free(l->name[i]); }
@@ -228,7 +216,7 @@ char *dl_rewrite(const char *base, const char *text, const char *local_dir, cons
         int is_map = !strncmp(line, "#EXT-X-MAP:", 11);
         if ((is_key || is_map) && strstr(line, "URI=\"")) {
             char uri[2048];
-            attr_str(line, "URI=", uri, sizeof uri);
+            hls_attr(line, "URI", uri, sizeof uri);
             if (is_map) fmp4 = 1;
             const char *nm = list_add(list, url_join(base, uri), prefix, is_key ? ".key" : ".mp4");
             char *u = strstr(line, "URI=\"") + 5, *ue = strchr(u, '"');
@@ -249,67 +237,6 @@ char *dl_rewrite(const char *base, const char *text, const char *local_dir, cons
     }
     if (o.p && !strstr(o.p, "#EXT-X-ENDLIST")) sb_str(&o, "#EXT-X-ENDLIST\n");
     return o.p;
-}
-
-/* the master playlist's variant to save: like the player's choice (H.264, the tallest up to maxq) */
-static int pick_variant(const char *master, int maxq, char *uri, size_t ucap, char *audio_uri, size_t acap, int *height)
-{
-    int best = -1, best_bw = 0;
-    char inf[1024] = "", group[128] = "";
-    uri[0] = audio_uri[0] = 0;
-    *height = 0;
-    const char *p = master;
-    while (*p) {
-        const char *e = p + strcspn(p, "\n");
-        char line[2048];
-        size_t L = e - p;
-        while (L && (p[L - 1] == '\r' || p[L - 1] == ' ')) L--;
-        if (L >= sizeof line) L = sizeof line - 1;
-        memcpy(line, p, L);
-        line[L] = 0;
-        p = *e ? e + 1 : e;
-        if (!strncmp(line, "#EXT-X-STREAM-INF:", 18)) { snprintf(inf, sizeof inf, "%s", line); continue; }
-        if (!inf[0] || !line[0] || line[0] == '#') continue;
-        char codecs[256], res[32], aud[128], bwv[32];
-        attr_str(inf, "CODECS=", codecs, sizeof codecs);
-        attr_str(inf, "RESOLUTION=", res, sizeof res);
-        attr_str(inf, "AUDIO=", aud, sizeof aud);
-        attr_str(inf, "BANDWIDTH=", bwv, sizeof bwv);
-        int bw = atoi(bwv), w = 0, h = 0;
-        if (res[0]) sscanf(res, "%dx%d", &w, &h);
-        int h264 = !codecs[0] || strstr(codecs, "avc1") || strstr(codecs, "avc3");
-        int bad = strstr(codecs, "hvc1") || strstr(codecs, "hev1") || strstr(codecs, "av01") || strstr(codecs, "vp09") || strstr(codecs, "dvh");
-        if (h264 && !bad) {
-            int score = (h && h <= maxq && w <= (maxq > 480 ? 1920 : 1152)) ? 100000 + h : (h ? 50000 - h : 1000 + bw / 1000);
-            if (score > best || (score == best && bw > best_bw)) {
-                best = score; best_bw = bw;
-                snprintf(uri, ucap, "%s", line);
-                snprintf(group, sizeof group, "%s", aud);
-                *height = h;
-            }
-        }
-        inf[0] = 0;
-    }
-    if (!uri[0]) return -1;
-    if (group[0]) {   /* separate audio rendition of that group (the default one) */
-        int best_def = -1;
-        p = master;
-        while (*p) {
-            const char *e = p + strcspn(p, "\n");
-            char line[2048];
-            size_t L = e - p < (long)sizeof line - 1 ? (size_t)(e - p) : sizeof line - 1;
-            memcpy(line, p, L);
-            line[L] = 0;
-            p = *e ? e + 1 : e;
-            if (strncmp(line, "#EXT-X-MEDIA:", 13) || !strstr(line, "TYPE=AUDIO")) continue;
-            char g[128], u[2048];
-            attr_str(line, "GROUP-ID=", g, sizeof g);
-            if (strcmp(g, group) || !attr_str(line, "URI=", u, sizeof u) || !u[0]) continue;
-            int def = strstr(line, "DEFAULT=YES") != NULL;
-            if (def > best_def) { best_def = def; snprintf(audio_uri, acap, "%s", u); }
-        }
-    }
-    return 0;
 }
 
 /* ------------------------------------------------------------ the worker */
@@ -558,19 +485,25 @@ static int run(dl_t *d)
     char *master = ani_master_text(s->url);
     if (!master) master = net_get2(s->url, s->referer, s->origin, &st, NULL, err, sizeof err);
     if (!master || st != 200) { snprintf(d->err, sizeof d->err, "playlist: %s", master ? "HTTP error" : err); free(master); free(src); return g_abort ? -2 : -1; }
-    char vrel[2048], arel[2048];
+    const char *audio_prefix = "a";
+    audio_language_t language = AUDIO_UNSPECIFIED;
     int height = s->height > 0 ? s->height : 0;
     char *vurl, *aurl = NULL;
     if (strstr(master, "#EXT-X-STREAM-INF")) {
-        int h = 0;
-        if (pick_variant(master, d->maxq, vrel, sizeof vrel, arel, sizeof arel, &h)) {
-            snprintf(d->err, sizeof d->err, "no H.264 stream");
+        hls_variant_t variant;
+        int dub = !strcmp(d->mode, "dub");
+        int pick = hls_pick_variant(master, d->maxq, dub, &variant);
+        if (pick < 0) {
+            snprintf(d->err, sizeof d->err, "%s", pick == HLS_NO_DUB ? "no dubbed audio" : "no H.264 stream");
             free(master); free(src);
             return -1;
         }
-        if (h) height = h;
-        vurl = url_join(s->url, vrel);
-        if (arel[0]) aurl = url_join(s->url, arel);
+        if (variant.height) height = variant.height;
+        vurl = url_join(s->url, variant.video);
+        if (variant.audio[0]) aurl = url_join(s->url, variant.audio);
+        language = variant.language;
+        /* A paused download may already contain the provider's default audio. */
+        if (dub && variant.language == AUDIO_ENGLISH) audio_prefix = "a-en";
         free(master);
         master = NULL;
     } else vurl = strdup(s->url);
@@ -585,7 +518,7 @@ static int run(dl_t *d)
         goto out;
     }
     vloc = dl_rewrite(vurl, vtxt, dirp, "v", &list);
-    if (atxt) aloc = dl_rewrite(aurl, atxt, dirp, "a", &list);
+    if (atxt) aloc = dl_rewrite(aurl, atxt, dirp, audio_prefix, &list);
     if (d->total && d->total != list.n) {   /* another stream than last time: start over */
         DIR *dd = opendir(dirp);
         if (dd) {
@@ -606,8 +539,9 @@ static int run(dl_t *d)
             if (write_text(path, vloc) || write_text(ip, aloc)) { snprintf(d->err, sizeof d->err, "cannot write to the SD card"); goto out; }
             char m[1024];
             snprintf(m, sizeof m,
-                     "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,AUTOSELECT=YES,URI=\"file:%s/a.m3u8\"\n"
-                     "#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO=\"a\"\nfile:%s/v.m3u8\n", dirp, dirp);
+                     "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",DEFAULT=YES,AUTOSELECT=YES,%sURI=\"file:%s/a.m3u8\"\n"
+                     "#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO=\"a\"\nfile:%s/v.m3u8\n",
+                     hls_language_attribute(language), dirp, dirp);
             snprintf(ip, sizeof ip, "%s/index.m3u8.tmp", dirp);
             if (write_text(ip, m)) { snprintf(d->err, sizeof d->err, "cannot write to the SD card"); goto out; }
         } else {

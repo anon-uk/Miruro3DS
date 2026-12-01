@@ -47,7 +47,8 @@ extern volatile double vp_seek_req;         /* set from tick: jump to this posit
 extern int vp_debug;                        /* verbose ffmpeg + network logging */            /* set (e.g. from tick) to leave vp_play like B does */
 void vp_set_ui(const vp_ui *ui);
 
-/* Blocking: plays fullscreen on the top screen until B, the end, or an error.
- * Returns 0 when playback ran, <0 on error (err gets a short reason). */
-int vp_play(const char *url, const char *referer, const char *title, char *err, size_t errlen);
+/* VP_PLAY_HOME tells the caller to enter HOME after the player's resources are freed. */
+enum { VP_PLAY_HOME = 1 };
+/* Returns 0 when playback ran, VP_PLAY_HOME on HOME, or <0 on error. */
+int vp_play(const char *url, const char *referer, const char *title, int dub, char *err, size_t errlen);
 #endif

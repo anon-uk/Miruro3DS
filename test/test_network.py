@@ -45,6 +45,13 @@ class Handler(BaseHTTPRequestHandler):
                 f"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x{height}\nvideo.m3u8\n".encode()
                 if height else b"ok"
             )
+            if path in ("/japanese-only", "/untagged"):
+                language = 'LANGUAGE="ja",' if path == "/japanese-only" else ""
+                body = (
+                    "#EXTM3U\n"
+                    f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",{language}NAME="Stereo",URI="audio.m3u8"\n'
+                    '#EXT-X-STREAM-INF:BANDWIDTH=10000,RESOLUTION=640x720,AUDIO="audio"\nvideo.m3u8\n'
+                ).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":

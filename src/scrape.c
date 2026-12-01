@@ -16,6 +16,7 @@
 #include "scrape.h"
 #include "net.h"
 #include "js.h"
+#include "hls.h"
 
 #ifdef __3DS__
 #include <3ds.h>
@@ -734,43 +735,22 @@ int ani_sources(const char *id, const char *ep, const char *mode, source_t **out
     return n;
 }
 
-/* best variant height that fits maxq in an HLS master playlist (same rules as the player's
- * hls_choose: H.264 only, <= maxq high, <= 1152 wide at 480p / 1920 at 720p) */
-static int master_fit(const char *m3u, int maxq, int *wout)
+static int master_fit(const char *m3u, source_t *s, int maxq)
 {
-    int best = -1, bw = 0, have_inf = 0, any = 0;
-    char inf[1024] = "";
-    for (const char *l = m3u; *l;) {
-        const char *e = l + strcspn(l, "\r\n");
-        size_t L = e - l;
-        if (L > 18 && !strncmp(l, "#EXT-X-STREAM-INF:", 18)) { snprintf(inf, sizeof inf, "%.*s", (int)L, l); have_inf = 1; }
-        else if (have_inf && L && l[0] != '#') {
-            any = 1;
-            have_inf = 0;
-            const char *c = strstr(inf, "CODECS=\"");
-            char codecs[256] = "";
-            if (c) { c += 8; snprintf(codecs, sizeof codecs, "%.*s", (int)strcspn(c, "\""), c); }
-            int h264 = !codecs[0] || strstr(codecs, "avc1") || strstr(codecs, "avc3");
-            if (strstr(codecs, "hvc1") || strstr(codecs, "hev1") || strstr(codecs, "av01") || strstr(codecs, "vp09")) h264 = 0;
-            int w = 0, h = 0;
-            const char *r = strstr(inf, "RESOLUTION=");
-            if (r) sscanf(r + 11, "%dx%d", &w, &h);
-            if (!h) h = 1;   /* unknown size: the player decides */
-            if (h264 && h <= maxq && w <= (maxq > 480 ? 1920 : 1152) && h > best) { best = h; bw = w; }
-        }
-        l = *e ? e + 1 : e;
-        if (*l == '\n') l++;
-    }
-    if (!any) best = 1;   /* a media playlist, not a master: one quality, size unknown */
-    if (wout) *wout = bw;
-    return best;
+    if (!strstr(m3u, "#EXT-X-STREAM-INF:")) return 1;
+    hls_variant_t variant;
+    int result = hls_pick_variant(m3u, maxq, !strcmp(s->track, "dub"), &variant);
+    if (result < 0) return result;
+    if (variant.height > maxq || variant.width > (maxq > 480 ? 1920 : 1152)) return -1;
+    s->width = variant.width;
+    return variant.height ? variant.height : 1;
 }
 
 static int probe_cached(source_t *s, int maxq)
 {
     char *m = ani_master_text(s->url);
     if (!m) return 0;
-    s->height = master_fit(m, maxq, &s->width);
+    s->height = master_fit(m, s, maxq);
     free(m);
     return 1;
 }
@@ -784,7 +764,7 @@ static int probe(source_t *s, int maxq, const atomic_int *cancel)
         /* A canceled mirror remains eligible if playback of the winner fails. */
         return cancel && atomic_load(cancel) ? 0 : -2;
     }
-    int h = master_fit(m, maxq, &s->width);
+    int h = master_fit(m, s, maxq);
     master_keep(s->url, m);
     return h;
 }
@@ -882,6 +862,11 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
         if (h == -1 || h > 0) skip = s;
     }
     if (best >= 0) return best;
+    for (int i = 0; i < n; i++)
+        if (v[i].height == HLS_NO_DUB) {
+            set_err(err, errlen, "no dubbed audio found%s", "");
+            return -1;
+        }
     char m[32];
     snprintf(m, sizeof m, "%dp", maxq);
     set_err(err, errlen, "no stream up to %s found (only larger ones?)", m);
