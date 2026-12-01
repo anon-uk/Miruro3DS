@@ -509,7 +509,8 @@ static u32 wait_keys(void)
 typedef struct { char url[1024]; char ref[8][256]; char org[8][128]; int nref; } subjob_t;
 static subjob_t g_sj;
 static subs_t g_subs_new;
-static volatile int g_subs_ready;
+static atomic_int g_subs_ready;
+static atomic_int g_subs_abort;
 static Thread g_subs_th;
 
 static void subs_worker(void *arg)
@@ -517,10 +518,11 @@ static void subs_worker(void *arg)
     long st = 0;
     char err[200] = "";
     char *v = NULL;
-    for (int i = 0; i < g_sj.nref && !(v && st == 200); i++) {
+    for (int i = 0; i < g_sj.nref && !atomic_load(&g_subs_abort) && !(v && st == 200); i++) {
         free(v);
-        v = net_get2(g_sj.url, g_sj.ref[i], g_sj.org[i], &st, NULL, err, sizeof err);
+        v = net_get_cancel(g_sj.url, g_sj.ref[i], g_sj.org[i], &g_subs_abort, &st, NULL, err, sizeof err);
     }
+    if (atomic_load(&g_subs_abort)) { free(v); return; }
     memset(&g_subs_new, 0, sizeof g_subs_new);
     if (v && st == 200) app_log("subtitles: %d lines", subs_parse(&g_subs_new, v));
     else app_log("subtitles failed (%ld %s)", st, v ? "" : err);
@@ -536,6 +538,7 @@ static void subs_join(void)
 /* a new episode: subtitles still loading for the last one are thrown away */
 static void subs_cancel(void)
 {
+    atomic_store(&g_subs_abort, 1);
     subs_join();
     if (g_subs_ready) { subs_free(&g_subs_new); g_subs_ready = 0; }
 }
@@ -544,8 +547,8 @@ static void subs_cancel(void)
 static void subs_take(void)
 {
     if (!g_subs_ready) return;
+    subs_join();
     g_subs_ready = 0;
-    subs_cancel();
     subs_free(&g_subs);
     g_subs = g_subs_new;
     memset(&g_subs_new, 0, sizeof g_subs_new);
@@ -556,8 +559,8 @@ static void subs_take(void)
  * (the subtitle host may only accept another server's, e.g. bee: megaplay works, vidtube 403) */
 static void subs_start(const source_t *s)
 {
-    subs_join();
-    subs_take();
+    subs_cancel();
+    atomic_store(&g_subs_abort, 0);
     memset(&g_sj, 0, sizeof g_sj);
     snprintf(g_sj.url, sizeof g_sj.url, "%s", s->subs);
     for (int i = -1; i < g_nsrc && g_sj.nref < 8; i++) {
@@ -1031,18 +1034,19 @@ static int run_player(const char *url, const char *referer, const char *origin, 
     }
     vp_start_at = 0;
     if (r == VP_PLAY_HOME) {
+        subs_cancel();
+        g_subs_url[0] = 0;
         if (!aptShouldClose()) {
             app_log("playback released for HOME at %.1fs", g_pos);
             aptJumpToHomeMenu();
             if (!aptShouldClose()) {
+                app_log("returned from HOME; reopening playback");
                 g_woke = 1;
                 if (g_bot_off) bottom_light(0);
             }
         }
         r = 0;
     }
-    if (g_gui) gui_resume();
-    else consoles_init();   /* the player owned the top screen, the controls the bottom one */
     return r;
 }
 
@@ -1080,6 +1084,7 @@ static int play_local(int li, episode_t *e, const char *title, const char *mode,
     for (;;) {
         busy(resume > 0 ? "reopening the download" : "opening the download");
         int r = run_player(url, "", "", title, e, resume, 1, mode, perr, sizeof perr);
+        if (aptShouldClose()) return 0;
         if (g_asleep) { g_woke = 0; g_asleep = 0; resume = g_sleep_pos > 3 ? g_sleep_pos - 2 : 0; continue; }
         if (g_woke) { g_woke = 0; resume = g_pos > 3 ? g_pos - 2 : 0; continue; }
         if (g_reopen) { resume = g_pos > 1 ? g_pos - 1 : 0; continue; }
@@ -1101,6 +1106,11 @@ int play_episode(int ei, const char *mode, char *msg, size_t msglen)
     g_t_req = osGetTime();
     g_t_shown = 0;
     int r = play_episode_(ei, mode, msg, msglen);
+    subs_cancel();
+    if (!aptShouldClose()) {
+        if (g_gui) gui_resume();
+        else consoles_init();
+    }
     dl_pause(0);
     return r;
 }
@@ -1160,8 +1170,7 @@ static int play_episode_(int ei, const char *mode, char *msg, size_t msglen)
             logf_("server %s/%s %dp (%s)\n", s->provider, s->server, s->height,
                   !strcmp(s->track, "ssub") ? (s->subs[0] ? "soft subs" : "no subs") : !strcmp(s->track, "sub") ? "hard subs" : "dub");
             if (strcmp(g_subs_url, s->subs)) {   /* subtitles belong to the provider */
-                subs_join();
-                subs_take();
+                subs_cancel();
                 subs_free(&g_subs);
                 overlay_reset();
                 snprintf(g_subs_url, sizeof g_subs_url, "%s", s->subs);
@@ -1181,7 +1190,7 @@ static int play_episode_(int ei, const char *mode, char *msg, size_t msglen)
             g_play_prov = g_play_srv = NULL;
             vp_master_url = vp_master_text = NULL;
             free(mt);
-            subs_join();   /* finished by now; for a reopen */
+            if (aptShouldClose()) return 0;
             subs_take();
             if (g_asleep) { g_woke = 1; g_pos = g_sleep_pos; }   /* stopped for sleep: continue where the lid closed */
             if (g_reopen && !g_woke) {
@@ -1573,7 +1582,7 @@ int main(int argc, char **argv)
         else sw = gui_run();
         if (!sw) break;
     }
-    if (g_gui == 0) consoles_init();
+    if (!g_gui && !aptShouldClose()) consoles_init();
     logf_("exit: interface left\n");
     int busy_threads = gui_stop();
     dl_exit();

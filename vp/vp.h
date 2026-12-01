@@ -7,6 +7,7 @@
 typedef struct { volatile u64 bytes; volatile int opens, seeks, waiting; } vp_net_stats_t;
 extern vp_net_stats_t vp_net_stats;
 extern volatile int vp_net_abort;
+int vp_net_interrupted(void);     /* includes a pending HOME or application close request */
 extern char vp_referer[1024];
 extern char vp_origin[256];       /* sent as Origin with every request when set (miruro's stream hosts want it) */
 extern double vp_start_at;        /* start playback at this position (seconds) when > 0 */

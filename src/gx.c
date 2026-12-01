@@ -72,11 +72,16 @@ int gx_init(void)
     return 0;
 }
 
-void gx_fini(void)
+void gx_release_targets(void)
 {
     if (g_top) C3D_RenderTargetDelete(g_top);
     if (g_bot) C3D_RenderTargetDelete(g_bot);
     g_top = g_bot = NULL;
+}
+
+void gx_fini(void)
+{
+    gx_release_targets();
     if (g_c2d) C2D_Fini();
     if (g_c3d) C3D_Fini();
     if (g_wide_on) gfxSetWide(false);   /* the console (classic interface, playback status) is 400 px */

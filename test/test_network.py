@@ -40,6 +40,8 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(4)
             if path == "/fast":
                 assert self.slow_started.wait(3)
+            if path == "/slow-subtitles":
+                time.sleep(4)
             height = {"/slow": 720, "/fast": 720, "/360": 360, "/480": 480}.get(path)
             body = (
                 f"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x{height}\nvideo.m3u8\n".encode()
@@ -72,6 +74,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.Temporar
     try:
         subprocess.run([sys.argv[1], base, str(Path(tmp) / "segment")], env=env, check=True, timeout=15)
         assert "/blocked" not in Handler.requests and "/other-group" not in Handler.requests
+        assert "/slow-subtitles" in Handler.requests
     finally:
         server.shutdown()
         thread.join()

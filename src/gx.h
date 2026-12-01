@@ -17,6 +17,7 @@
 void gx_set_wide(int on);   /* top screen 800 px wide (drawn in 400 px coordinates, twice the detail across) */
 int gx_init(void);          /* 0 ok */
 void gx_fini(void);
+void gx_release_targets(void);    /* wait for queued draws before freeing their textures */
 int gx_ready(void);
 
 void gx_frame_begin(void);

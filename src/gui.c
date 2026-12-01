@@ -2022,20 +2022,24 @@ static int animate(void)
 /* ------------------------------------------------------------ screens owned / lent to the player */
 void gui_suspend(void)
 {
-    if (!g_gui) return;
+    if (!gx_ready()) return;
     info_drop_eps();
+    gx_release_targets();
     img_drop_textures();
     img_trim(1u << 20);   /* the player buffers in the heap: keep only the newest 1 MB of downloads */
-    gspWaitForVBlank();   /* the last frame is drawn: its textures are free now */
-    gspWaitForVBlank();
     gx_fini();
 }
 
 void gui_resume(void)
 {
-    if (!g_gui) return;
+    if (!g_gui || gx_ready()) return;
     gx_set_wide(g_wide);   /* the player may have changed it (touch) */
-    gx_init();
+    if (gx_init()) {
+        app_log("could not restore graphical interface; switching to text");
+        g_ui_text = 1;
+        g_switch = 1;
+        return;
+    }
     img_resume();
     g_dirty = 1;
 }
@@ -2079,7 +2083,9 @@ int gui_run(void)
         if (job_poll()) g_dirty = 1;
         if (img_poll()) g_dirty = 1;
         touch(kd, kh, ku);
+        if (g_switch || g_quit_gui || aptShouldClose()) break;
         keys(kd & ~KEY_TOUCH, kh);
+        if (g_switch || g_quit_gui || aptShouldClose()) break;
         if (animate()) g_dirty = 1;
         info_tick();
         prefetch_tick();
@@ -2119,10 +2125,11 @@ int gui_run(void)
     }
     net_log = old_log;
     aptUnhook(&cookie);
-    img_drop_textures();
-    gspWaitForVBlank();
-    gspWaitForVBlank();
-    gx_fini();
+    if (gx_ready()) {
+        gx_release_targets();
+        img_drop_textures();
+        gx_fini();
+    }
     g_gui = 0;
     return g_switch ? 1 : 0;
 }

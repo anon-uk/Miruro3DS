@@ -136,7 +136,7 @@ typedef struct {
     C3D_Tex rtex[16];           /* the frame on screen, rearranged by the GPU's transfer engine */
     u16 *stage;                 /* tile columns cut out of the frame (contiguous), per tile */
     Tex3DS_SubTexture rsub[16];
-    int stex_ok, srows, gpu_ok;
+    int stex_ok, srows, gpu_ok, c2d_ok;
     u64 cp_sum, cp_max, dec_sum, dec_max; int ncp, ndec;   /* debug timing: frame copy, packet decode */
     double av_sum, av_min, av_max; int nav;               /* debug: audio clock minus shown frame time */
     volatile double late;       /* how far the picture on screen is behind the audio clock (s) */
@@ -286,7 +286,7 @@ static char *hls_choose(const char *url, int dub, int *no_dub)
     return out;
 }
 
-static int interrupt_cb(void *u) { return vp_net_abort; }
+static int interrupt_cb(void *u) { return vp_net_interrupted(); }
 
 /* ------------------------------------------------------------------ audio */
 static void audio_reclaim(vp_ctx *c)
@@ -984,7 +984,7 @@ static void clear_top(int scr_w)
         u8 *fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, NULL, NULL);
         memset(fb, 0, scr_w * TOP_H * 3);
         gfxFlushBuffers();
-        gfxSwapBuffers();
+        gfxScreenSwapBuffers(GFX_TOP, false);
         gspWaitForVBlank();
     }
 }
@@ -1073,16 +1073,18 @@ static int ask_minute(int cur_min, int dur_min)
     return atoi(buf);
 }
 
-static void do_seek(vp_ctx *c, double target)
+static int do_seek(vp_ctx *c, double target)
 {
     if (target < 0) target = 0;
     c->seek_req = 1;
     for (int i = 0; i < 300 && !(c->decoder_parked && c->audio_parked); i++) svcSleepThread(10000000);
+    if (!(c->decoder_parked && c->audio_parked)) return -1;
     double audio_start = -1e9;
     int mem = seek_in_memory(c, target, &audio_start);
     if (!mem) {
         vp_net_abort = 1;                 /* unblock a reader waiting on the network */
-        for (int i = 0; i < 300 && !(c->reader_parked && c->decoder_parked && c->audio_parked); i++) svcSleepThread(10000000);
+        for (int i = 0; i < 300 && !c->reader_parked; i++) svcSleepThread(10000000);
+        if (!c->reader_parked) return -1;  /* av_read_frame and avformat_seek_file must never overlap */
         vp_net_cancel_prefetch();
         vp_net_abort = 0;
         pq_clear(c, &c->vq); pq_clear(c, &c->aq);
@@ -1122,6 +1124,7 @@ static void do_seek(vp_ctx *c, double target)
     c->decoder_done = 0;
     c->audio_started = 0;
     c->seek_req = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ main entry */
@@ -1321,19 +1324,19 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
     gfxSet3D(false);
     gfxSetWide(c->scr_w > TOP_W);
     clear_top(c->scr_w);
-    if (!c->gpu_ok) {
-        C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-        C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
-        C2D_Prepare();
-        /* (C2D_CreateScreenTarget is always 400 wide) */
-        c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-        if (c->target)
-            C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
-                GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
-                GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
-                GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
-        c->gpu_ok = 1;
+    if (!(c->gpu_ok = C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) || !(c->c2d_ok = C2D_Init(C2D_DEFAULT_MAX_OBJECTS))) {
+        snprintf(err, errlen, "could not initialize the display");
+        goto out;
     }
+    C2D_Prepare();
+    /* C2D_CreateScreenTarget is always 400 wide. */
+    c->target = C3D_RenderTargetCreate(TOP_H, c->scr_w, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    if (!c->target) { snprintf(err, errlen, "could not allocate the top screen"); goto out; }
+    C3D_RenderTargetSetOutput(c->target, GFX_TOP, GFX_LEFT,
+        GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
+        GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
+        GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO));
+    vp_log("top screen ready (%d px)", c->scr_w);
     c->sw = vp_sub_w > TOP_W && c->scr_w > TOP_W ? 2 * TOP_W : TOP_W;
     c->stw = c->sw > 512 ? 1024 : 512;
     if (C3D_TexInit(&c->stex, c->stw, SUB_TEX_H, GPU_RGBA8)) {
@@ -1343,6 +1346,17 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
         C3D_TexFlush(&c->stex);
         c->stex_ok = 1;
     }
+
+    double shown_pts = 0;
+    /* Resume while we still own the demuxer. The reader starts at the new position. */
+    if (vp_start_at > 1 && (duration <= 0 || vp_start_at < duration - 2)) {
+        vp_log("starting at %.0fs", vp_start_at);
+        c->reader_parked = c->decoder_parked = c->audio_parked = 1;
+        do_seek(c, vp_start_at);
+        c->reader_parked = c->decoder_parked = c->audio_parked = 0;
+        shown_pts = vp_start_at;
+    }
+    vp_start_at = 0;
 
     bool n3ds = false;
     APT_CheckNew3DS(&n3ds);
@@ -1362,15 +1376,9 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
     u64 skip_t = 0;        /* time of the last L/R press (0: none pending) */
     u64 end_wait = 0;
     u64 wall0 = 0;
-    double wall_base = 0, last_status = 0, shown_pts = 0;
+    double wall_base = 0, last_status = 0;
     u64 last_bytes = 0, last_bytes_t = osGetTime();
     double kbps = 0;
-    if (vp_start_at > 1 && (duration <= 0 || vp_start_at < duration - 2)) {   /* resume */
-        vp_log("starting at %.0fs", vp_start_at);
-        do_seek(c, vp_start_at);
-        shown_pts = vp_start_at;
-    }
-    vp_start_at = 0;
     while (!aptShouldClose()) {
         aptHandleSleep();
         if (aptShouldClose()) break;
@@ -1435,7 +1443,7 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
             if (seek_tgt > duration - 1) seek_tgt = duration - 1;
             if (seek_tgt < 0) seek_tgt = 0;
             if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-            do_seek(c, seek_tgt);
+            if (do_seek(c, seek_tgt)) { snprintf(err, errlen, "player could not pause for seek"); goto stop; }
             started = 0;
             shown_pts = seek_tgt;
         }
@@ -1463,7 +1471,7 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
             else if (osGetTime() - stall_t > 1500) {
                 vp_log("sound stuck at %.1fs - restarting playback there", clock);
                 if (c->ndsp_ok) ndspChnSetPaused(AUD_CH, true);
-                do_seek(c, clock);
+                if (do_seek(c, clock)) { snprintf(err, errlen, "player could not pause for seek"); goto stop; }
                 started = 0;
                 shown_pts = clock;
                 stall_t = osGetTime();
@@ -1502,6 +1510,7 @@ int vp_play(const char *url, const char *referer, const char *title, int dub, ch
                     c->av_sum += av; c->nav++;
                 }
                 gpu_draw(c, show, c->ring_pts[show] >= 0 ? c->ring_pts[show] : shown_pts);
+                if (!c->shown) vp_log("first video frame queued");
                 c->shown++;
                 {   /* frame counter for the bottom screen */
                     u32 h = c->ring_hash[show];
@@ -1600,6 +1609,7 @@ stop:
     vp_log("stopping: threads done");
 out:
     vp_net_abort = 1;
+    vp_log("stopping: audio and network");
     if (c->ndsp_ok) { ndspChnWaveBufClear(AUD_CH); ndspChnReset(AUD_CH); ndspExit(); }
     if (c->fmt) avformat_close_input(&c->fmt);
     vp_net_reset();
@@ -1609,7 +1619,10 @@ out:
     if (c->actx) avcodec_free_context(&c->actx);
     if (c->swr) swr_free(&c->swr);
     if (c->aframe) av_frame_free(&c->aframe);
-    if (c->mvd_ok) mvdstdExit();
+    if (c->mvd_ok) {
+        vp_log("stopping: video decoder");
+        mvdstdExit();
+    }
     if (c->mvd_in) linearFree(c->mvd_in);
     if (vp_debug && c->nsig == SIG_N)
         for (int i = 0; i < SIG_N; i++) {
@@ -1619,20 +1632,24 @@ out:
         }
     if (c->wbdata) linearFree(c->wbdata);
     vp_log("stopping: gpu");
+    /* Deleting the target drains Citro3D's queue before we free transfer sources and textures. */
+    if (c->target) C3D_RenderTargetDelete(c->target);
     for (int i = 0; i < VRING; i++) if (c->ring[i]) linearFree(c->ring[i]);
     if (c->stage) linearFree(c->stage);
-    if (c->gpu_ok) {
-        for (int n = 0; n < c->ntx * c->nty; n++) if (c->rtex[n].data) C3D_TexDelete(&c->rtex[n]);
-        if (c->stex_ok) C3D_TexDelete(&c->stex);
-        if (c->target) C3D_RenderTargetDelete(c->target);
-        C2D_Fini();
-        C3D_Fini();
-    }
+    for (int n = 0; n < c->ntx * c->nty; n++) if (c->rtex[n].data) C3D_TexDelete(&c->rtex[n]);
+    if (c->stex_ok) C3D_TexDelete(&c->stex);
+    if (c->c2d_ok) C2D_Fini();
+    if (c->gpu_ok) C3D_Fini();
     free(open_url);
     free(c);
     gfxSetScreenFormat(GFX_TOP, old_fmt);
     gfxSetWide(false);
     gfxSet3D(old_3d);
+    vp_log("stopping: display released");
+    if (!aptShouldClose() && aptShouldJumpToHome()) {
+        err[0] = 0;    /* also handles a HOME request that interrupted opening or seeking */
+        return VP_PLAY_HOME;
+    }
     if (err[0]) { vp_log("error: %s", err); ret = -1; }
     return ret;
 }

@@ -485,6 +485,13 @@ char *net_get_to(const char *url, const char *referer, const char *origin, long 
                             status, len, err, errlen);
 }
 
+char *net_get_cancel(const char *url, const char *referer, const char *origin, const atomic_int *cancel,
+                     long *status, size_t *len, char *err, size_t errlen)
+{
+    return net_get_transfer(url, referer, origin, 0, 0, SIZE_MAX - 1, cancel,
+                            status, len, err, errlen);
+}
+
 char *net_get_playlist(const char *url, const char *referer, const char *origin,
                        const atomic_int *cancel, long *status)
 {

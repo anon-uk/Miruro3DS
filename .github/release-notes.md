@@ -4,6 +4,10 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.7
+- **HOME Menu return.** Playback resumes directly after leaving the HOME Menu. The player seeks to the saved position before starting its playback threads.
+- **Playback exit.** The player waits for pending GPU draws before freeing their buffers and cancels pending subtitle requests when playback ends. The log now shows the first frame submission and the stages of player shutdown.
+
 ### New in 0.4.6
 - **Dub audio selection.** Dub mode prefers English when a stream offers multiple audio tracks, including for new offline downloads. An existing download that contains only Japanese audio needs to be downloaded again in Dub mode.
 - **HOME Menu resume.** The player releases the video and audio hardware before entering the HOME Menu. Returning to the app reopens the episode near where you left off.

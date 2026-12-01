@@ -60,6 +60,11 @@ typedef struct {
 } pf_slot_t;
 
 volatile int vp_net_abort;        /* set by the player to unblock everything */
+
+int vp_net_interrupted(void)
+{
+    return vp_net_abort || vp_quit_req || aptShouldJumpToHome() || aptShouldClose();
+}
 char vp_referer[1024];
 char vp_origin[256];
 static s32 g_net_prio = 0x30;
@@ -427,11 +432,11 @@ static void vstream_destroy(vstream *s)
 static int wait_headers(vstream *s)
 {
     LightLock_Lock(&s->lock);
-    while (!s->headers && !vp_net_abort)
+    while (!s->headers && !vp_net_interrupted())
         CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
     int st = s->status, err = s->err;
     LightLock_Unlock(&s->lock);
-    if (vp_net_abort) return -1;
+    if (vp_net_interrupted()) return -1;
     if (err || st >= 400 || st == 0) return -5;
     return 0;
 }
@@ -564,15 +569,16 @@ static int net_down(const vstream *s)
 static int net_pause(int ms)
 {
     for (int i = 0; i < ms / 100; i++) {
-        if (vp_net_abort) return 0;
+        if (vp_net_interrupted()) return 0;
         svcSleepThread(100 * 1000000LL);
     }
-    return !vp_net_abort;
+    return !vp_net_interrupted();
 }
 #define NET_RETRY_S 120           /* how long a lost connection is waited for before giving up */
 
 int pbnet_open(const char *url, void **handle, int64_t *size)
 {
+    if (vp_net_interrupted()) return -5;
     vp_net_stats.opens++;
     vstream *pf = pf_take(url);
     if (pf) {
@@ -583,7 +589,7 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
             pf_kick(url);
             return 0;
         }
-        int rejected = vp_net_abort || request_rejected(pf);
+        int rejected = vp_net_interrupted() || request_rejected(pf);
         vstream_destroy(pf);
         if (rejected) return -5;
     }
@@ -617,12 +623,12 @@ int pbnet_read(void *h, unsigned char *buf, int n)
     vstream *s = h;
     LightLock_Lock(&s->lock);
     for (int t = 0;; t++) {
-        while (!s->fill && !s->done && !vp_net_abort) {
+        while (!s->fill && !s->done && !vp_net_interrupted()) {
             vp_net_stats.waiting = 1;
             CondVar_WaitTimeout(&s->cv, &s->lock, 100 * 1000000LL);
         }
         vp_net_stats.waiting = 0;
-        if (vp_net_abort || s->fill || !net_down(s) || t >= NET_RETRY_S) break;
+        if (vp_net_interrupted() || s->fill || !net_down(s) || t >= NET_RETRY_S) break;
         /* the connection broke in the middle of a download: continue from where it stopped */
         LightLock_Unlock(&s->lock);
         if (t == 0) vp_log("download interrupted at %lld (%s) - resuming", (long long)s->pos, s->errbuf);
@@ -632,7 +638,7 @@ int pbnet_read(void *h, unsigned char *buf, int n)
         LightLock_Lock(&s->lock);
         if (!go) break;
     }
-    if (vp_net_abort) { LightLock_Unlock(&s->lock); return -0x54495845; /* AVERROR_EXIT */ }
+    if (vp_net_interrupted()) { LightLock_Unlock(&s->lock); return -0x54495845; /* AVERROR_EXIT */ }
     if (!s->fill) {
         int err = s->err;
         LightLock_Unlock(&s->lock);

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,28 @@ static double now(void)
     struct timespec ts;
     assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
     return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void *cancel_download(void *arg)
+{
+    const struct timespec delay = { .tv_nsec = 200000000 };
+    nanosleep(&delay, NULL);
+    atomic_store((atomic_int *)arg, 1);
+    return NULL;
+}
+
+static void check_cancel(const char *base)
+{
+    char url[256], err[CURL_ERROR_SIZE];
+    long status;
+    atomic_int cancel = 0;
+    pthread_t thread;
+    snprintf(url, sizeof url, "%s/slow-subtitles", base);
+    assert(!pthread_create(&thread, NULL, cancel_download, &cancel));
+    double start = now();
+    assert(!net_get_cancel(url, NULL, NULL, &cancel, &status, NULL, err, sizeof err));
+    assert(now() - start < 2);
+    assert(!pthread_join(thread, NULL));
 }
 
 static void check_dub(const char *base)
@@ -109,6 +132,7 @@ int main(int argc, char **argv)
     assert(quality[1].height == 480 && quality[2].height == 0);
 
     check_dub(argv[1]);
+    check_cancel(argv[1]);
     net_exit();
     puts("Network filter, redirects, connection reuse, and stream selection passed");
     return 0;
