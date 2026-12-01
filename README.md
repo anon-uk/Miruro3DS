@@ -47,6 +47,8 @@ The bottom screen shows touch controls while a video plays: title and episode, b
 - Survives short Wi-Fi drops: downloads wait for the connection and resume where they broke off
 - Seeking lands on the keyframe at or just before the target (up to a few seconds early), so the picture starts at once
 - Checks the servers of an episode and plays one that has a stream up to the chosen maximum; if it fails, the next one (continuing at the same spot)
+- Checks up to two mirrors in parallel within the preferred subtitle group and stops the other check when one reaches the requested quality
+- Blocks known ad, tracking, phishing, and malware domains in the background, including redirects. This covers Miruro3DS traffic. Content served from an allowed host can still contain ads or unsafe files.
 - Closing the lid pauses playback (buttons are ignored while it is closed); press A to continue after opening. If the console sleeps, playback reopens at the same spot after waking up
 - Uses the free RAM as buffer (about 65 MB: minutes of read-ahead, and jumps back or forward inside it play without downloading again)
 - Settings: sub/dub, subtitles, max quality, download quality, top screen 400 or 800 px wide (default 800), subtitle size
@@ -103,7 +105,10 @@ ffmpeg 5.1 for the 3DS: copy `deps/ffmpeg/pbnet.c` into `libavformat/` of the ff
 ```
 make            # build/Miruro3DS.cia and build/Miruro3DS.3dsx
 make linux-test # host builds: scraper tests (build/t, build/th, build/ts), downloads (build/td <hls url> [maxq]), touch controls preview (build/tc -> build/ctrl.ppm)
+make network-test # local HTTP tests for domain filtering, redirects, and mirror selection
 ```
+
+The app ships a snapshot of HaGeZi's Multi LIGHT and Threat Intelligence Feeds Mini lists under GPL-3.0. `python3 dev/build-net-blocklist.py 3ds/net-blocklist.bin light-onlydomains.txt tif.mini-onlydomains.txt` rebuilds the bundled index from the two domain-only files. [Snapshot source](https://github.com/hagezi/dns-blocklists/tree/258cd769d544e093eb12107b028000d2a3f283ac/wildcard) · [License](./LICENSE)
 
 ## Layout
 - `src/` app: `main3ds.c` (settings, history, playback, classic interface), `gui.c` (graphical interface), `gx.c` (drawing, system font), `img.c` (picture downloads and decoding), `dl.c` (downloads), `ctrl.c` (player touch controls), `ft.c` (TrueType text), scraper, network, subtitles, overlay; `js.c` reads the data miruro's pages embed

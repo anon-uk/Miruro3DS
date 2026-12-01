@@ -356,7 +356,9 @@ static int fetch(const char *url, const source_t *s, const char *path, long long
         }
         *bytes = b0;
         if (r == -2 || g_abort) return -2;
-        for (int w = 0; w < 10 * (tr + 1) && !g_abort; w++) nap(200);   /* Wi-Fi hiccup: wait a little */
+        if (r == NET_SAVE_BLOCKED) return -1;
+        if (tr < 3)
+            for (int w = 0; w < 10 * (tr + 1) && !g_abort; w++) nap(200);   /* Wi-Fi hiccup: wait a little */
     }
     return -1;
 }

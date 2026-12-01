@@ -19,7 +19,8 @@ LDFLAGS   := -specs=3dsx.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(OUT)/Miru
 LIBS      := -L$(FFMPEG)/lib -lavformat -lavcodec -lswresample -lavutil -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lturbojpeg -lfreetype -lbz2 -lpng16 -lz -lcitro2d -lcitro3d -lctru -lm
 
 SRC       := src/main3ds.c src/gui.c src/gx.c src/img.c src/net.c src/js.c src/scrape.c src/subs.c src/overlay.c src/ft.c src/ctrl.c src/dl.c src/upd.c vp/vp.c vp/vp_net.c
-OBJ       := $(patsubst %.c,$(OUT)/%.o,$(notdir $(SRC)))
+BLOCKLIST := 3ds/net-blocklist.S
+OBJ       := $(patsubst %.c,$(OUT)/%.o,$(notdir $(SRC))) $(OUT)/net-blocklist.o
 vpath %.c src vp
 
 all: $(OUT)/Miruro3DS.3dsx $(OUT)/Miruro3DS.cia
@@ -27,6 +28,10 @@ all: $(OUT)/Miruro3DS.3dsx $(OUT)/Miruro3DS.cia
 $(OUT)/%.o: %.c $(wildcard src/*.h) vp/vp.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/net-blocklist.o: $(BLOCKLIST) 3ds/net-blocklist.bin
+	@mkdir -p $(OUT)
+	$(CC) $(ARCH) -D__3DS__ -c $< -o $@
 
 $(OUT)/Miruro3DS.elf: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
@@ -55,12 +60,17 @@ $(OUT)/Miruro3DS.cia: $(OUT)/Miruro3DS.elf $(OUT)/Miruro3DS.smdh $(OUT)/Miruro3D
 
 linux-test:
 	@mkdir -p $(OUT)
-	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/t test/test_linux.c src/net.c src/js.c src/scrape.c src/subs.c -lcurl -lpthread
-	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/th test/test_home.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
-	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/ts test/test_search.c src/net.c src/js.c src/scrape.c -lcurl -lpthread
-	gcc -O1 -g -Wall -Wno-unused-parameter -Wno-format-truncation -Isrc -o $(OUT)/td test/test_dl.c src/dl.c src/net.c -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/t test/test_linux.c src/net.c src/js.c src/scrape.c src/subs.c $(BLOCKLIST) -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/th test/test_home.c src/net.c src/js.c src/scrape.c $(BLOCKLIST) -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/ts test/test_search.c src/net.c src/js.c src/scrape.c $(BLOCKLIST) -lcurl -lpthread
+	gcc -O1 -g -Wall -Wno-unused-parameter -Wno-format-truncation -Isrc -o $(OUT)/td test/test_dl.c src/dl.c src/net.c $(BLOCKLIST) -lcurl -lpthread
 	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/tc test/test_ctrl.c src/ctrl.c src/ft.c $$(pkg-config --cflags --libs freetype2) -lm
+
+network-test:
+	@mkdir -p $(OUT)
+	gcc -O1 -g -Wall -Wno-unused-parameter -Isrc -o $(OUT)/tn test/test_network.c src/net.c src/js.c src/scrape.c $(BLOCKLIST) -lcurl -lpthread
+	python3 test/test_network.py $(OUT)/tn
 
 clean:
 	rm -rf $(OUT)
-.PHONY: all clean linux-test
+.PHONY: all clean linux-test network-test

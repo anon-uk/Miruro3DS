@@ -50,8 +50,10 @@ typedef struct {
 static src_cache_t g_sc[NSC];
 static int g_sc_next;
 
-static void master_keep(const char *url, const char *text)
+static void master_keep(const char *url, char *text)
 {
+    char *key = strdup(url);
+    if (!key) { free(text); return; }
     MLOCK();
     int i = -1;
     for (int k = 0; k < NMC; k++)
@@ -59,8 +61,8 @@ static void master_keep(const char *url, const char *text)
     if (i < 0) i = g_mc_next++ % NMC;
     free(g_mc[i].url);
     free(g_mc[i].text);
-    g_mc[i].url = strdup(url);
-    g_mc[i].text = strdup(text);
+    g_mc[i].url = key;
+    g_mc[i].text = text;
     MUNLOCK();
 }
 
@@ -764,31 +766,92 @@ static int master_fit(const char *m3u, int maxq, int *wout)
     return best;
 }
 
-static int probe(source_t *s, int maxq)
+static int probe_cached(source_t *s, int maxq)
 {
-    if (!s->hls) return s->height > 0 ? (s->height <= maxq ? s->height : -1) : 1;
     char *m = ani_master_text(s->url);
-    if (m) {
-        int h = master_fit(m, maxq, &s->width);
-        free(m);
-        return h;
-    }
-    long st;
-    char e[200];
-    /* short timeouts so a dead or hanging mirror fails over quickly instead of stalling 15-30 s */
-    m = net_get_to(s->url, s->referer, s->origin, 5L, 10L, &st, NULL, e, sizeof e);
-    int h;
-    if (!m || st != 200 || !strstr(m, "#EXTM3U")) h = -2;
-    else { h = master_fit(m, maxq, &s->width); master_keep(s->url, m); }
+    if (!m) return 0;
+    s->height = master_fit(m, maxq, &s->width);
     free(m);
+    return 1;
+}
+
+static int probe(source_t *s, int maxq, const atomic_int *cancel)
+{
+    long st;
+    char *m = net_get_playlist(s->url, s->referer, s->origin, cancel, &st);
+    if (!m || st != 200 || !strstr(m, "#EXTM3U")) {
+        free(m);
+        /* A canceled mirror remains eligible if playback of the winner fails. */
+        return cancel && atomic_load(cancel) ? 0 : -2;
+    }
+    int h = master_fit(m, maxq, &s->width);
+    master_keep(s->url, m);
     return h;
+}
+
+typedef struct {
+    source_t *sources[2];
+    int maxq;
+    atomic_int winner, cancel[2];
+} probe_pair_t;
+
+static void probe_slot(probe_pair_t *pair, int slot)
+{
+    source_t *s = pair->sources[slot];
+    s->height = probe(s, pair->maxq, &pair->cancel[slot]);
+    int none = -1;
+    if (s->height >= pair->maxq && atomic_compare_exchange_strong(&pair->winner, &none, slot))
+        atomic_store(&pair->cancel[1 - slot], 1);
+}
+
+#ifdef __3DS__
+static void probe_worker(void *arg) { probe_slot(arg, 1); }
+#else
+static void *probe_worker(void *arg) { probe_slot(arg, 1); return NULL; }
+#endif
+
+/* Both mirrors are in the same preference group. Only a match at the target
+ * quality can end the race early. Otherwise the ordered selection below
+ * compares the results and can fall back to a lower quality or another group. */
+static int probe_pair(source_t *first, source_t *second, int maxq, int *probes)
+{
+    (*probes)++;
+    if (second) {
+        probe_pair_t pair = { .sources = { first, second }, .maxq = maxq, .winner = -1 };
+#ifdef __3DS__
+        s32 priority = 0x30;
+        svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
+        Thread thread = threadCreate(probe_worker, &pair, 64 * 1024, priority, -2, false);
+        if (thread) {
+            probe_slot(&pair, 0);
+            threadJoin(thread, U64_MAX);
+            threadFree(thread);
+#else
+        pthread_t thread;
+        if (!pthread_create(&thread, NULL, probe_worker, &pair)) {
+            probe_slot(&pair, 0);
+            pthread_join(thread, NULL);
+#endif
+            (*probes)++;
+            return atomic_load(&pair.winner);
+        }
+    }
+    first->height = probe(first, maxq, NULL);
+    return first->height >= maxq ? 0 : -1;
+}
+
+static int same_mirror(const source_t *a, const source_t *b)
+{
+    return !strcmp(a->track, b->track) && !strcmp(a->provider, b->provider) &&
+           !strcmp(a->referer, b->referer);
 }
 
 int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
 {
+    enum { MAX_PROBES = 8 };
     int best = -1, probes = 0;
     const source_t *skip = NULL;
-    for (int i = 0; i < n && probes < 8; i++) {
+    for (int i = 0; i < n; i++) {
         source_t *s = &v[i];
         /* groups (soft subs, hard subs, soft without English) are in preference order:
          * a fitting stream of an earlier group wins over a taller one of a later group */
@@ -796,9 +859,23 @@ int ani_pick(source_t *v, int n, int maxq, char *err, size_t errlen)
         if (s->height == -3) continue;   /* failed to play */
         /* a provider's servers on the same host are mirrors of the same encodes: once one
          * answered, skip the others (different hosts, like bee's VidPlay, can differ) */
-        if (skip && !strcmp(skip->track, s->track) && !strcmp(skip->provider, s->provider) &&
-            !strcmp(skip->referer, s->referer)) continue;
-        if (!s->height || !s->hls) { s->height = probe(s, maxq); probes++; }
+        if (skip && same_mirror(skip, s)) continue;
+        if (!s->hls) {
+            if (!s->height) s->height = 1;
+            if (s->height > maxq) s->height = -1;
+        } else if (!s->height && !probe_cached(s, maxq)) {
+            if (probes >= MAX_PROBES) continue;
+            int other = -1;
+            if (probes + 1 < MAX_PROBES) {
+                for (int j = i + 1; j < n && same_group(s, &v[j]); j++) {
+                    if (v[j].height < 0 || same_mirror(s, &v[j]) || (skip && same_mirror(skip, &v[j]))) continue;
+                    if (v[j].hls && !v[j].height && !probe_cached(&v[j], maxq)) other = j;
+                    break;
+                }
+            }
+            int winner = probe_pair(s, other < 0 ? NULL : &v[other], maxq, &probes);
+            if (winner >= 0) return winner ? other : i;
+        }
         int h = s->height;
         if (h >= maxq) return i;
         if (h > 0 && (best < 0 || h > v[best].height)) best = i;

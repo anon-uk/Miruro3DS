@@ -12,8 +12,10 @@
  *    response starts arriving.
  */
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <curl/curl.h>
 #include "net.h"
 #include "pb.h"
@@ -67,6 +69,10 @@ typedef struct {
     CURL *e;
     char host[128];             /* "scheme://host[:port]" last used on this handle */
     char *fbuf;                 /* persistent stdio buffer for net_save reuse handles */
+    size_t (*header)(char *, size_t, size_t, void *);
+    void *header_data;
+    CURLcode filter_error;
+    int saw_location;
 } pb_conn_t;
 
 static pb_conn_t *g_pool[CONN_POOL_MAX];
@@ -74,6 +80,92 @@ static int g_pool_n;
 static CURLSH *g_share;
 static void nolog(const char *fmt, ...) { (void)fmt; }
 void (*net_log)(const char *fmt, ...) = nolog;
+
+/* Sorted little-endian domain hashes, linked read-only from 3ds/net-blocklist.S. */
+extern const uint64_t net_blocklist[];
+extern const uint32_t net_blocklist_count;
+
+static int domain_blocked(const char *host)
+{
+    size_t len = strlen(host);
+    if (len && host[len - 1] == '.') len--;
+    const char *end = host + len;
+    for (const char *label = host; label < end;) {
+        uint64_t hash = UINT64_C(14695981039346656037);
+        const char *dot = NULL;
+        for (const char *p = label; p < end; p++) {
+            unsigned char ch = *p;
+            if (!dot && ch == '.') dot = p;
+            if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            hash = (hash ^ ch) * UINT64_C(1099511628211);
+        }
+        if (!dot) break;
+        size_t lo = 0, hi = net_blocklist_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            uint64_t entry = net_blocklist[mid];
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            entry = __builtin_bswap64(entry);
+#endif
+            if (entry == hash) return 1;
+            if (entry < hash) lo = mid + 1;
+            else hi = mid;
+        }
+        label = dot + 1;
+    }
+    return 0;
+}
+
+static CURLcode check_url(const char *url, const char *base)
+{
+    CURLU *parsed = curl_url();
+    if (!parsed) return CURLE_OUT_OF_MEMORY;
+    char *scheme = NULL, *host = NULL;
+    CURLcode result = CURLE_URL_MALFORMAT;
+    unsigned int flags = base ? CURLU_URLENCODE | CURLU_ALLOW_SPACE : 0;
+    if ((!base || !curl_url_set(parsed, CURLUPART_URL, base, 0)) &&
+        !curl_url_set(parsed, CURLUPART_URL, url, flags) &&
+        !curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0)) {
+        if (strcmp(scheme, "http") && strcmp(scheme, "https")) result = CURLE_UNSUPPORTED_PROTOCOL;
+        else if (!curl_url_get(parsed, CURLUPART_HOST, &host, CURLU_PUNYCODE)) {
+            if (domain_blocked(host)) {
+                net_log("[net] blocked host: %s\n", host);
+                result = CURLE_REMOTE_ACCESS_DENIED;
+            } else result = CURLE_OK;
+        }
+    }
+    curl_free(scheme);
+    curl_free(host);
+    curl_url_cleanup(parsed);
+    return result;
+}
+
+static size_t filter_header(char *data, size_t size, size_t n, void *arg)
+{
+    pb_conn_t *c = arg;
+    size_t len = size * n;
+    if (len >= 5 && !memcmp(data, "HTTP/", 5)) c->saw_location = 0;
+    if (!c->saw_location && len > 9 && !strncasecmp(data, "Location:", 9)) {
+        long status = 0;
+        curl_easy_getinfo(c->e, CURLINFO_RESPONSE_CODE, &status);
+        if (status >= 300 && status < 400) {
+            const char *start = data + 9, *end = data + len;
+            while (start < end && (*start == ' ' || *start == '\t')) start++;
+            while (end > start && strchr(" \t\r\n", end[-1])) end--;
+            if (start < end) {
+                char *location = strndup(start, (size_t)(end - start));
+                char *base = NULL;
+                c->saw_location = 1;
+                curl_easy_getinfo(c->e, CURLINFO_EFFECTIVE_URL, &base);
+                c->filter_error = location ? check_url(location, base) : CURLE_OUT_OF_MEMORY;
+                free(location);
+                /* libcurl follows Location after delivering the headers. */
+                if (c->filter_error != CURLE_OK) return 0;
+            }
+        }
+    }
+    return c->header ? c->header(data, size, n, c->header_data) : len;
+}
 
 static void url_host(const char *url, char *out, size_t cap)
 {
@@ -174,14 +266,19 @@ void net_exit(void)
     curl_global_cleanup();
 }
 
-/* used by the player's download threads too */
-void pb_curl_prepare(void *ce)
+static void conn_prepare(pb_conn_t *c)
 {
-    CURL *e = ce;
+    CURL *e = c->e;
+    c->header = NULL;
+    c->header_data = NULL;
     curl_easy_setopt(e, CURLOPT_SHARE, g_share);
     curl_easy_setopt(e, CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(e, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(e, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(e, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, filter_header);
+    curl_easy_setopt(e, CURLOPT_HEADERDATA, c);
     curl_easy_setopt(e, CURLOPT_USERAGENT, UA);
     curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(e, CURLOPT_DNS_CACHE_TIMEOUT, 1800L);
@@ -222,13 +319,20 @@ void *pb_conn_acquire(const char *url)
     PUNLOCK();
     if (!c) c = conn_new();
     else curl_easy_reset(c->e);
-    if (c) pb_curl_prepare(c->e);
+    if (c) conn_prepare(c);
     return c;
 }
 
 void *pb_conn_easy(void *conn)
 {
     return conn ? ((pb_conn_t *)conn)->e : NULL;
+}
+
+void pb_conn_headers(void *conn, size_t (*header)(char *, size_t, size_t, void *), void *data)
+{
+    pb_conn_t *c = conn;
+    c->header = header;
+    c->header_data = data;
 }
 
 void pb_conn_release(void *conn, const char *url, int keep_alive)
@@ -249,14 +353,19 @@ void pb_conn_release(void *conn, const char *url, int keep_alive)
     if (evict) conn_free(evict);
 }
 
-int pb_conn_perform(void *conn, volatile int *awaiting, volatile int *abort1, volatile int *abort2)
+static CURLcode conn_perform(pb_conn_t *c, const char *url, char *error,
+                             volatile int *awaiting, volatile int *abort1, volatile int *abort2,
+                             const atomic_int *cancel)
 {
-    pb_conn_t *c = conn;
     if (!c || !c->m || !c->e) return CURLE_FAILED_INIT;
+    c->saw_location = 0;
+    c->filter_error = check_url(url, NULL);
+    if (c->filter_error != CURLE_OK) goto filtered;
     volatile int local_await = 1;
     volatile int *aw = awaiting ? awaiting : &local_await;
     *aw = 1;
-    curl_easy_setopt(c->e, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
+    curl_easy_setopt(c->e, CURLOPT_URL, url);
+    curl_easy_setopt(c->e, CURLOPT_ERRORBUFFER, error);
     curl_easy_setopt(c->e, CURLOPT_SOCKOPTDATA, (void *)aw);
 
     CURLMcode mc = curl_multi_add_handle(c->m, c->e);
@@ -265,13 +374,15 @@ int pb_conn_perform(void *conn, volatile int *awaiting, volatile int *abort1, vo
     int running = 0, aborted = 0;
     CURLcode res = CURLE_OK;
     for (;;) {
+        if ((abort1 && *abort1) || (abort2 && *abort2) || (cancel && atomic_load(cancel))) {
+            aborted = 1;
+            break;
+        }
         mc = curl_multi_perform(c->m, &running);
         if (mc != CURLM_OK || running == 0) break;
-        if ((abort1 && *abort1) || (abort2 && *abort2)) { aborted = 1; break; }
         int wait_ms = *aw ? 10 : 50;
         mc = curl_multi_poll(c->m, NULL, 0, wait_ms, NULL);
         if (mc != CURLM_OK) break;
-        if ((abort1 && *abort1) || (abort2 && *abort2)) { aborted = 1; break; }
     }
     if (aborted) res = CURLE_ABORTED_BY_CALLBACK;
     else if (mc != CURLM_OK) res = mc == CURLM_OUT_OF_MEMORY ? CURLE_OUT_OF_MEMORY : CURLE_RECV_ERROR;
@@ -282,18 +393,29 @@ int pb_conn_perform(void *conn, volatile int *awaiting, volatile int *abort1, vo
             if (msg->msg == CURLMSG_DONE && msg->easy_handle == c->e) res = msg->data.result;
     }
     curl_multi_remove_handle(c->m, c->e);
-    return (int)res;
+    if (c->filter_error == CURLE_OK) return res;
+filtered:
+    snprintf(error, CURL_ERROR_SIZE, "%s", c->filter_error == CURLE_REMOTE_ACCESS_DENIED
+             ? "blocked by the network filter" : curl_easy_strerror(c->filter_error));
+    return c->filter_error;
 }
 
-typedef struct { char *p; size_t n, cap; volatile int *awaiting; } buf_t;
+int pb_conn_perform(void *conn, const char *url, char *error, volatile int *awaiting,
+                    volatile int *abort1, volatile int *abort2)
+{
+    return conn_perform(conn, url, error, awaiting, abort1, abort2, NULL);
+}
+
+typedef struct { char *p; size_t n, cap, limit; volatile int *awaiting; } buf_t;
 static size_t on_body(char *d, size_t sz, size_t n, void *u)
 {
     buf_t *b = u;
     if (b->awaiting) *b->awaiting = 0;
     size_t t = sz * n;
+    if (t > b->limit - b->n) return 0;
     if (b->n + t + 1 > b->cap) {
         size_t nc = b->cap ? b->cap : 65536;
-        while (b->n + t + 1 > nc) nc *= 2;
+        while (b->n + t + 1 > nc) nc = nc > b->limit / 2 ? b->limit + 1 : nc * 2;
         char *np = realloc(b->p, nc);
         if (!np) return 0;
         b->p = np; b->cap = nc;
@@ -314,26 +436,25 @@ char *net_get2(const char *url, const char *referer, const char *origin, long *s
     return net_get_to(url, referer, origin, 0, 0, status, len, err, errlen);
 }
 
-char *net_get_to(const char *url, const char *referer, const char *origin, long connect_to, long total_to,
-                 long *status, size_t *len, char *err, size_t errlen)
+static char *net_get_transfer(const char *url, const char *referer, const char *origin,
+                              long connect_to, long total_to, size_t limit, const atomic_int *cancel,
+                              long *status, size_t *len, char *err, size_t errlen)
 {
-    void *conn = pb_conn_acquire(url);
+    pb_conn_t *conn = pb_conn_acquire(url);
     CURL *e = pb_conn_easy(conn);
     struct curl_slist *hl = NULL;
     volatile int awaiting = 1;
-    buf_t b = { 0, 0, 0, &awaiting };
+    buf_t b = { .limit = limit, .awaiting = &awaiting };
     char eb[CURL_ERROR_SIZE] = "";
     *status = 0;
     if (err && errlen) err[0] = 0;
     if (!e) { if (err) snprintf(err, errlen, "curl init failed"); return NULL; }
-    curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_ACCEPT_ENCODING, "");
     if (connect_to > 0) curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT, connect_to);
     curl_easy_setopt(e, CURLOPT_TIMEOUT, total_to > 0 ? total_to : 30L);
     if (total_to > 0 && total_to < 20) curl_easy_setopt(e, CURLOPT_LOW_SPEED_TIME, total_to);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &b);
-    curl_easy_setopt(e, CURLOPT_ERRORBUFFER, eb);
     if (referer && referer[0]) curl_easy_setopt(e, CURLOPT_REFERER, referer);
     if (origin && origin[0]) {
         char h[300];
@@ -341,19 +462,34 @@ char *net_get_to(const char *url, const char *referer, const char *origin, long 
         hl = curl_slist_append(hl, h);
         curl_easy_setopt(e, CURLOPT_HTTPHEADER, hl);
     }
-    CURLcode rc = (CURLcode)pb_conn_perform(conn, &awaiting, NULL, NULL);
-    curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, status);
+    CURLcode rc = conn_perform(conn, url, eb, &awaiting, NULL, NULL, cancel);
+    if (conn->filter_error == CURLE_OK) curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, status);
     pb_conn_release(conn, url, rc == CURLE_OK);
     curl_slist_free_all(hl);
     if (rc != CURLE_OK) {
         if (err) snprintf(err, errlen, "%s", eb[0] ? eb : curl_easy_strerror(rc));
-        net_log("GET failed %.120s: %s\n", url, eb[0] ? eb : curl_easy_strerror(rc));
+        if (rc != CURLE_ABORTED_BY_CALLBACK && rc != CURLE_REMOTE_ACCESS_DENIED)
+            net_log("GET failed %.120s: %s\n", url, eb[0] ? eb : curl_easy_strerror(rc));
         free(b.p);
         return NULL;
     }
-    if (!b.p) { b.p = malloc(1); b.p[0] = 0; }
+    if (!b.p) b.p = calloc(1, 1);
     if (len) *len = b.n;
     return b.p;
+}
+
+char *net_get_to(const char *url, const char *referer, const char *origin, long connect_to, long total_to,
+                 long *status, size_t *len, char *err, size_t errlen)
+{
+    return net_get_transfer(url, referer, origin, connect_to, total_to, SIZE_MAX - 1, NULL,
+                            status, len, err, errlen);
+}
+
+char *net_get_playlist(const char *url, const char *referer, const char *origin,
+                       const atomic_int *cancel, long *status)
+{
+    return net_get_transfer(url, referer, origin, 5L, 10L, 2 * 1024 * 1024, cancel,
+                            status, NULL, NULL, 0);
 }
 
 /* ------------------------------------------------------------ downloads to a file */
@@ -394,8 +530,9 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
         /* a handle kept by the caller keeps its own CURLM connection cache and stdio
          * write buffer across segments (no TCP/TLS handshake or 256 KB malloc per part) */
         c = *reuse;
-        if (c) { curl_easy_reset(c->e); pb_curl_prepare(c->e); }
-        else { c = conn_new(); if (c) pb_curl_prepare(c->e); }
+        if (c) curl_easy_reset(c->e);
+        else c = conn_new();
+        if (c) conn_prepare(c);
         if (c && !c->fbuf) c->fbuf = malloc(SAVE_BUF);
         if (c && c->fbuf) setvbuf(f, c->fbuf, _IOFBF, SAVE_BUF);
     } else {
@@ -410,14 +547,12 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
     char eb[CURL_ERROR_SIZE] = "";
     volatile int awaiting = 1;
     save_t s = { f, abort, bytes, &awaiting };
-    curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_file);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, &s);
     curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_progress);
     curl_easy_setopt(e, CURLOPT_XFERINFODATA, &s);
-    curl_easy_setopt(e, CURLOPT_ERRORBUFFER, eb);
 #ifdef __3DS__
     curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 131072L);
 #endif
@@ -428,7 +563,7 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
         hl = curl_slist_append(hl, h);
         curl_easy_setopt(e, CURLOPT_HTTPHEADER, hl);
     }
-    CURLcode rc = (CURLcode)pb_conn_perform(c, &awaiting, abort, NULL);
+    CURLcode rc = conn_perform(c, url, eb, &awaiting, abort, NULL, NULL);
     curl_slist_free_all(hl);
     int bad = fclose(f) != 0;
     free(tmp_fbuf);
@@ -442,7 +577,8 @@ int net_save(const char *url, const char *referer, const char *origin, const cha
     if (rc != CURLE_OK || bad) {
         if (err) snprintf(err, errlen, "%s", aborted ? "stopped" : bad ? "cannot write to the SD card" : eb[0] ? eb : curl_easy_strerror(rc));
         remove(path);
-        return aborted ? -2 : -1;
+        if (aborted) return -2;
+        return rc == CURLE_REMOTE_ACCESS_DENIED ? NET_SAVE_BLOCKED : -1;
     }
     return 0;
 }

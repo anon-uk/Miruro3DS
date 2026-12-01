@@ -316,16 +316,13 @@ static void dl_thread(void *arg)
         LightLock_Unlock(&s->lock);
         return;
     }
-    curl_easy_setopt(e, CURLOPT_URL, s->url);
     curl_easy_setopt(e, CURLOPT_BUFFERSIZE, 131072L);
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_write);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, s);
-    curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, on_header);
-    curl_easy_setopt(e, CURLOPT_HEADERDATA, s);
+    pb_conn_headers(conn, on_header, s);
     curl_easy_setopt(e, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(e, CURLOPT_XFERINFOFUNCTION, on_xfer);
     curl_easy_setopt(e, CURLOPT_XFERINFODATA, s);
-    curl_easy_setopt(e, CURLOPT_ERRORBUFFER, s->errbuf);
     struct curl_slist *hl = NULL;
     char line[1100];
     if (vp_referer[0]) {
@@ -343,9 +340,9 @@ static void dl_thread(void *arg)
         snprintf(r, sizeof r, "%lld-", (long long)s->req_start);
         curl_easy_setopt(e, CURLOPT_RANGE, r);
     }
-    CURLcode rc = (CURLcode)pb_conn_perform(conn, &s->awaiting, &s->stop, &vp_net_abort);
+    CURLcode rc = (CURLcode)pb_conn_perform(conn, s->url, s->errbuf, &s->awaiting, &s->stop, &vp_net_abort);
     long code = 0;
-    curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
+    if (rc != CURLE_REMOTE_ACCESS_DENIED) curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
     char *pl_base = NULL, *pl_txt = NULL;
     if (rc == CURLE_OK && code >= 200 && code < 300 && s->m3u_state == 1 && s->m3u) {
         char *eff = NULL;
@@ -551,8 +548,17 @@ void vp_net_reset(void)
     for (int i = 0; i < PL_MAX; i++) pl_free_data(&old[i]);
 }
 
-/* a connection-level failure (no HTTP answer: Wi-Fi gone, DNS, timeout) as opposed to an HTTP error */
-static int net_down(const vstream *s) { return s->err > 0 && s->err < 400 && s->status < 400; }
+static int request_rejected(const vstream *s)
+{
+    return s->err == CURLE_REMOTE_ACCESS_DENIED || s->err == CURLE_URL_MALFORMAT ||
+           s->err == CURLE_UNSUPPORTED_PROTOCOL;
+}
+
+/* Wait for Wi-Fi after connection failures. Rejected requests and HTTP errors are final. */
+static int net_down(const vstream *s)
+{
+    return s->err > 0 && s->err < 400 && s->status < 400 && !request_rejected(s);
+}
 
 /* wait up to `ms` unless the player aborts; 0 = aborted */
 static int net_pause(int ms)
@@ -577,8 +583,9 @@ int pbnet_open(const char *url, void **handle, int64_t *size)
             pf_kick(url);
             return 0;
         }
+        int rejected = vp_net_abort || request_rejected(pf);
         vstream_destroy(pf);
-        if (vp_net_abort) return -5;
+        if (rejected) return -5;
     }
 
     vstream *s = vstream_new(url);

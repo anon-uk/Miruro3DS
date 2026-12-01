@@ -4,6 +4,10 @@ Miruro3DS: stream and download anime on the **New 3DS** / New 2DS XL. Based on [
 
 ![FBI QR code: latest Miruro3DS.cia](https://raw.githubusercontent.com/anon-uk/Miruro3DS/claude/dreamy-hamilton-0avb2k/3ds/fbi-qr.png)
 
+### New in 0.4.5
+- **Faster mirror selection.** Checks up to two streaming mirrors at a time and moves on as soon as one reaches the requested quality. Subtitle preferences and the maximum playback quality still apply.
+- **Background network filtering.** Blocks requests and redirects to known ad, tracker, phishing, and malware domains using a bundled HaGeZi blocklist. It filters Miruro3DS traffic by domain, so ads on the same host as an allowed video can still play.
+
 ### New in 0.4.4
 - **Faster HTTPS connections:** puts `X25519` and `P-256` first in mbedTLS's elliptic curve list instead of the slow default `secp521r1`, cutting TLS handshake time on the 3DS CPU, and keeps DNS lookups cached for 30 minutes
 - **Much faster server selection:** lowers mirror probe timeouts (5 s connect / 10 s total) so dead or stalled servers fail over quickly, and remembers the last working provider/server to try first on future episodes
